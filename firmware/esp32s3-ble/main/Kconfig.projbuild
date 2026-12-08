@@ -1,0 +1,52 @@
+menu "wxAi Bridge (BLE HID)"
+
+    config WXAI_WIFI_SSID
+        string "WiFi SSID"
+        default ""
+        help
+            客服 PC 所在的办公 WiFi。ESP32 需与 iPhone 处于同一局域网，
+            PC 才能通过 TCP 向它下发按键/点击。
+
+    config WXAI_WIFI_PASSWORD
+        string "WiFi password"
+        default ""
+        help
+            留空表示开放网络。也可用 gitignore 的 main/wifi_creds.h 覆盖。
+
+    config WXAI_TCP_PORT
+        int "TCP listen port"
+        default 3232
+        range 1024 65535
+
+    config WXAI_DISCOVERY_PORT
+        int "UDP discovery port"
+        default 3233
+        range 1024 65535
+
+    config WXAI_TOKEN
+        string "Shared token"
+        default "change-me-per-device"
+        help
+            每台设备唯一，须与 agent-pc 的 esp32_token 一致。
+
+    config WXAI_IDLE_RELEASE_MS
+        int "Idle release keys (ms)"
+        default 2000
+        range 200 60000
+
+    config WXAI_PERSONA
+        string "Default persona"
+        default "standard"
+
+    config WXAI_HID_NAME
+        string "BLE device name"
+        default "wxAi HID"
+        help
+            iPhone「设置 → 蓝牙」里显示的设备名。
+
+endmenu
+
+config EXAMPLE_SSP_ENABLED
+    bool "Secure Simple Pairing"
+    depends on BT_CLASSIC_ENABLED
+    default y

@@ -16,6 +16,12 @@ firmware/esp32s3/sdkconfig
 firmware/esp32s3/sdkconfig.old
 firmware/esp32s3/managed_components/
 firmware/esp32s3/dependencies.lock
+firmware/esp32s3-ble/build/
+firmware/esp32s3-ble/sdkconfig
+firmware/esp32s3-ble/sdkconfig.old
+firmware/esp32s3-ble/managed_components/
+firmware/esp32s3-ble/dependencies.lock
+firmware/esp32s3-ble/main/wifi_creds.h
 
 # 本地配置与密钥（示例文件 *.example.json 需要提交）
 agent-pc/config.json
