@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { Card, Tag, Space, Button, Tabs, Slider, Empty, message, Divider } from 'antd';
 import {
@@ -80,8 +80,8 @@ export default function DeviceDetail() {
   });
   const [features, setFeatures] = useState<Record<string, any>>({});
   const [logs, setLogs] = useState<any[]>([]);
-  const [tick, setTick] = useState(0);
-  const [streamKey, setStreamKey] = useState(0);
+  const [frameSrc, setFrameSrc] = useState('');
+  const frameUrlRef = useRef('');
 
   const loadStatus = () =>
     fetch(`${API}/ios/${id}/status`).then((r) => r.json()).then((j) => setStatus(j.data)).catch(() => undefined);
@@ -103,7 +103,6 @@ export default function DeviceDetail() {
     const t1 = setInterval(() => {
       loadStatus();
       loadControl();
-      setTick((x) => x + 1);
     }, 2000);
     const t2 = setInterval(loadLogs, 5000);
     return () => {
@@ -116,13 +115,36 @@ export default function DeviceDetail() {
   const live = !!status?.frameConnected && (status?.age ?? 999) < 25;
   const esp32 = control?.esp32 || {};
 
-  // 流断了/长时间没帧时自动重连 MJPEG（保留最后一帧，不闪白）
+  // 预加载轮询画面：只在拿到新图后替换，不闪白；约 8fps。
   useEffect(() => {
-    if ((status?.age ?? 0) > 30) {
-      const t = setTimeout(() => setStreamKey((k) => k + 1), 3000);
-      return () => clearTimeout(t);
-    }
-  }, [status?.age]);
+    let alive = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const tick = async () => {
+      try {
+        const r = await fetch(`${API}/ios/${id}/frame.jpg?t=${Date.now()}`, { cache: 'no-store' });
+        if (r.ok && alive) {
+          const blob = await r.blob();
+          const url = URL.createObjectURL(blob);
+          const old = frameUrlRef.current;
+          frameUrlRef.current = url;
+          setFrameSrc(url);
+          if (old) setTimeout(() => URL.revokeObjectURL(old), 800);
+        }
+      } catch {
+        /* keep last frame */
+      }
+      if (alive) timer = setTimeout(tick, 120);
+    };
+    tick();
+    return () => {
+      alive = false;
+      if (timer) clearTimeout(timer);
+      if (frameUrlRef.current) {
+        URL.revokeObjectURL(frameUrlRef.current);
+        frameUrlRef.current = '';
+      }
+    };
+  }, [id]);
 
   const pcEspText = esp32.connected
     ? `已连接${esp32.ip ? ' ' + esp32.ip : ''}`
@@ -197,13 +219,17 @@ export default function DeviceDetail() {
     <div style={{ width: 230, margin: '0 auto' }}>
       <div style={{ position: 'relative', borderRadius: 40, padding: 9, background: '#1d1d20', boxShadow: '0 18px 40px rgba(0,0,0,.35)' }}>
         <div style={{ position: 'relative', borderRadius: 32, overflow: 'hidden', aspectRatio: '1170 / 2532', background: '#000' }}>
-          <img
-            key={streamKey}
-            src={`${API}/ios/${id}/stream.mjpg`}
-            alt={id}
-            onError={() => setStreamKey((k) => k + 1)}
-            style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
-          />
+          {frameSrc ? (
+            <img
+              src={frameSrc}
+              alt={id}
+              style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+            />
+          ) : (
+            <div style={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center', color: '#4e5969' }}>
+              <MobileOutlined style={{ fontSize: 34 }} />
+            </div>
+          )}
           {!live && (
             <div style={{ position: 'absolute', inset: 0, background: 'rgba(0,0,0,.55)', display: 'grid', placeItems: 'center', color: '#c9d1e3', textAlign: 'center', padding: 20 }}>
               <div>
