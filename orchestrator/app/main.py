@@ -931,6 +931,14 @@ async def inspect_flag_toggle(name: str, body: FlagToggle):
     return {"code": 0, "data": insp.feature_flags()}
 
 
+@app.post("/api/v1/inspect/flags/{name}/usage")
+async def inspect_flag_usage(name: str):
+    if name not in insp.DEFAULT_FLAGS:
+        raise HTTPException(404, "flag not found")
+    insp.bump_usage(name)
+    return {"code": 0, "data": insp.feature_flags()}
+
+
 @app.websocket("/ws")
 async def websocket(ws: WebSocket):
     await hub.connect(ws)

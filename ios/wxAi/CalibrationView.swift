@@ -1,25 +1,38 @@
 import SwiftUI
 
+private struct RegionDef: Identifiable {
+    let id: String
+    let name: String
+    let color: Color
+    let keyPath: WritableKeyPath<IosProfile, RectModel>
+}
+
+private struct FeatureDef: Identifiable {
+    let id: String
+    let name: String
+    let keyPath: WritableKeyPath<IosFeatures, FeaturePoint>
+}
+
 struct CalibrationView: View {
     @ObservedObject var model: AppModel
     @State private var mode: Int = 0  // 0 区域, 1 特征点
 
-    private let regions: [(String, Color, WritableKeyPath<IosProfile, RectModel>)] = [
-        ("群标题", Brand.purple, \.title),
-        ("聊天区", Brand.success, \.chat),
-        ("输入框", Brand.warning, \.input),
+    private let regions: [RegionDef] = [
+        RegionDef(id: "title", name: "群标题", color: Brand.purple, keyPath: \.title),
+        RegionDef(id: "chat", name: "聊天区", color: Brand.success, keyPath: \.chat),
+        RegionDef(id: "input", name: "输入框", color: Brand.warning, keyPath: \.input),
     ]
 
-    private let featureDefs: [(String, WritableKeyPath<IosFeatures, FeaturePoint>)] = [
-        ("列表页 · 返回", \.listBack),
-        ("列表页 · 项", \.listItem),
-        ("列表页 · 搜索", \.listSearch),
-        ("聊天页 · 返回", \.chatBack),
-        ("聊天页 · 输入框(键盘收起)", \.chatInput),
-        ("聊天页 · 发送(键盘收起)", \.chatSend),
-        ("聊天页 · 输入框(键盘弹出)", \.chatInputKb),
-        ("聊天页 · 发送(键盘弹出)", \.chatSendKb),
-        ("列表页 · @ 角标", \.atBadge),
+    private let featureDefs: [FeatureDef] = [
+        FeatureDef(id: "listBack", name: "列表页 · 返回", keyPath: \.listBack),
+        FeatureDef(id: "listItem", name: "列表页 · 项", keyPath: \.listItem),
+        FeatureDef(id: "listSearch", name: "列表页 · 搜索", keyPath: \.listSearch),
+        FeatureDef(id: "chatBack", name: "聊天页 · 返回", keyPath: \.chatBack),
+        FeatureDef(id: "chatInput", name: "聊天页 · 输入框(键盘收起)", keyPath: \.chatInput),
+        FeatureDef(id: "chatSend", name: "聊天页 · 发送(键盘收起)", keyPath: \.chatSend),
+        FeatureDef(id: "chatInputKb", name: "聊天页 · 输入框(键盘弹出)", keyPath: \.chatInputKb),
+        FeatureDef(id: "chatSendKb", name: "聊天页 · 发送(键盘弹出)", keyPath: \.chatSendKb),
+        FeatureDef(id: "atBadge", name: "列表页 · @ 角标", keyPath: \.atBadge),
     ]
 
     var body: some View {
@@ -29,8 +42,7 @@ struct CalibrationView: View {
                     title: "校准",
                     subtitle: "画面叠加预览 · ROI 与微信特征坐标",
                     trailing: AnyView(
-                        ActionButton(title: "保存", icon: "checkmark",
-                                     tint: Brand.primary, filled: true) {
+                        ActionButton(title: "保存", icon: "checkmark", tint: Brand.primary) {
                             if mode == 0 { model.saveProfile() } else { model.saveFeatures() }
                         }
                         .frame(width: 92)
@@ -40,13 +52,11 @@ struct CalibrationView: View {
                 framePreview
 
                 HStack(spacing: 10) {
-                    ActionButton(title: "ESP32 辅助自动适配",
-                                 icon: "wand.and.stars",
+                    ActionButton(title: "ESP32 辅助自动适配", icon: "wand.and.stars",
                                  tint: Brand.purple, filled: false) {
                         model.autofit()
                     }
-                    ActionButton(title: "刷新画面",
-                                 icon: "arrow.clockwise",
+                    ActionButton(title: "刷新画面", icon: "arrow.clockwise",
                                  tint: Brand.primary, filled: false) {
                         model.refresh()
                     }
@@ -77,8 +87,7 @@ struct CalibrationView: View {
         let aspect = max(0.4, min(1.2, w / max(1, h)))
 
         return ZStack {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color.black)
+            RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color.black)
 
             GeometryReader { geo in
                 ZStack(alignment: .topLeading) {
@@ -93,16 +102,14 @@ struct CalibrationView: View {
                         }
                     }
 
-                    // ROI
-                    ForEach(regions, id: \.0) { item in
-                        let r = model.profile[keyPath: item.2]
-                        regionBox(r, color: item.1, label: item.0, size: geo.size)
+                    ForEach(regions) { item in
+                        let r = model.profile[keyPath: item.keyPath]
+                        regionBox(r, color: item.color, label: item.name, size: geo.size)
                     }
 
-                    // 特征点
                     if mode == 1 {
-                        ForEach(featureDefs, id: \.0) { item in
-                            let p = model.features[keyPath: item.1]
+                        ForEach(featureDefs) { item in
+                            let p = model.features[keyPath: item.keyPath]
                             Circle()
                                 .stroke(Color.white, lineWidth: 1.5)
                                 .background(Circle().fill(Brand.primary.opacity(0.9)))
@@ -137,21 +144,21 @@ struct CalibrationView: View {
 
     private var regionEditor: some View {
         Card("区域 ROI（归一化 0~1）") {
-            ForEach(regions, id: \.0) { item in
-                let r = model.profile[keyPath: item.2]
+            ForEach(regions) { item in
+                let r = model.profile[keyPath: item.keyPath]
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
-                        RoundedRectangle(cornerRadius: 2).fill(item.1).frame(width: 8, height: 8)
-                        Text(item.0).font(.system(size: 13, weight: .semibold))
+                        RoundedRectangle(cornerRadius: 2).fill(item.color).frame(width: 8, height: 8)
+                        Text(item.name).font(.system(size: 13, weight: .semibold))
                         Spacer()
                         Text(String(format: "x%.2f y%.2f w%.2f h%.2f", r.x, r.y, r.w, r.h))
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundColor(.secondary)
                     }
-                    SliderRow(label: "X", value: bindingRect(item.2, \.x), tint: item.1)
-                    SliderRow(label: "Y", value: bindingRect(item.2, \.y), tint: item.1)
-                    SliderRow(label: "W", value: bindingRect(item.2, \.w), tint: item.1)
-                    SliderRow(label: "H", value: bindingRect(item.2, \.h), tint: item.1)
+                    SliderRow(label: "X", value: bindingRect(item.keyPath, \.x), tint: item.color)
+                    SliderRow(label: "Y", value: bindingRect(item.keyPath, \.y), tint: item.color)
+                    SliderRow(label: "W", value: bindingRect(item.keyPath, \.w), tint: item.color)
+                    SliderRow(label: "H", value: bindingRect(item.keyPath, \.h), tint: item.color)
                 }
                 .padding(.vertical, 4)
             }
@@ -162,18 +169,18 @@ struct CalibrationView: View {
 
     private var featureEditor: some View {
         Card("微信特征坐标（归一化 0~1）") {
-            ForEach(featureDefs, id: \.0) { item in
-                let p = model.features[keyPath: item.1]
+            ForEach(featureDefs) { item in
+                let p = model.features[keyPath: item.keyPath]
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text(item.0).font(.system(size: 13, weight: .semibold))
+                        Text(item.name).font(.system(size: 13, weight: .semibold))
                         Spacer()
                         Text(String(format: "x%.3f  y%.3f", p.x, p.y))
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundColor(.secondary)
                     }
-                    SliderRow(label: "X", value: pointBinding(item.1, axisX: true), tint: Brand.primary)
-                    SliderRow(label: "Y", value: pointBinding(item.1, axisX: false), tint: Brand.purple)
+                    SliderRow(label: "X", value: pointBinding(item.keyPath, axisX: true), tint: Brand.primary)
+                    SliderRow(label: "Y", value: pointBinding(item.keyPath, axisX: false), tint: Brand.purple)
                 }
                 .padding(.vertical, 4)
             }

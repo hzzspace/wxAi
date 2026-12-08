@@ -140,7 +140,7 @@ final class KeyboardViewController: UIInputViewController {
 
         switch mode {
         case .letters:
-            addRow(lettersRow1, weight: nil)
+            addRow(lettersRow1)
             addRow(lettersRow2, inset: true)
             addRow(lettersRow3, inset: false, special: true)
             addRow(bottomRow, special: false)

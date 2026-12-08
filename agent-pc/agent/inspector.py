@@ -119,7 +119,7 @@ class QueueClient:
 
     def bump(self, flag: str) -> None:
         try:
-            self._post(f"/api/v1/inspect/flags/{flag}/toggle", {"enabled": True})
+            self._post(f"/api/v1/inspect/flags/{flag}/usage", {})
         except Exception:  # noqa: BLE001
             pass
 
@@ -237,6 +237,8 @@ class Inspector:
                 self.queue.set_status(qid, "skipped", error="未找到目标群")
                 self.stats["skipped"] += 1
                 return True
+            if flags.auto_scroll_find:
+                self.queue.bump("autoScrollFind")
 
             self._wait(timing.enter_group_ms)
             self.queue.add_step(qid, "enter_group", "", timing.enter_group_ms)
@@ -246,18 +248,22 @@ class Inspector:
 
             if flags.hide_keyboard_when_idle:
                 self.queue.add_step(qid, "open_input", "自定义键盘", timing.open_input_ms)
+                self.queue.bump("hideKeyboardWhenIdle")
             self.controller.open_input()
             self._wait(timing.open_input_ms)
 
+            prefilled = bool((item.get("reply") or "").strip())
             reply = (item.get("reply") or self.reply_fn(item) or "").strip()
             if not reply:
                 self.queue.set_status(qid, "skipped", error="无可用回复")
                 self.stats["skipped"] += 1
                 return True
+            self.queue.bump("quickReplies" if prefilled else "aiReply")
 
             sender = (item.get("sender") or "").strip()
             if flags.reverse_at_sender and sender and not reply.startswith("@"):
                 reply = f"@{sender} {reply}"
+                self.queue.bump("reverseAtSender")
 
             self._wait(timing.type_reply_ms)
             self.queue.add_step(qid, "type_reply", reply[:40], timing.type_reply_ms)
@@ -273,6 +279,7 @@ class Inspector:
             if flags.back_to_list:
                 self._wait(timing.back_to_list_ms)
                 self.controller.back_to_list()
+                self.queue.bump("backToList")
             return True
         except Exception as exc:  # noqa: BLE001
             self.queue.set_status(qid, "failed", error=str(exc))
