@@ -46,6 +46,7 @@ interface Flag {
   label: string;
   enabled: boolean;
   usage: number;
+  implemented?: boolean;
 }
 
 const STATUS_COLOR: Record<string, string> = {
@@ -307,12 +308,18 @@ export default function Inspect() {
                   <Badge color={f.enabled ? '#00b42a' : '#c9cdd4'} />
                   <span>{f.label}</span>
                   <Tag style={{ marginInlineEnd: 0 }}>用 {f.usage}</Tag>
+                  {f.implemented === false && <Tag color="default">未接入</Tag>}
                 </Space>
-                <Switch size="small" checked={f.enabled} onChange={(v) => toggleFlag(f.name, v)} />
+                <Switch
+                  size="small"
+                  checked={f.enabled}
+                  disabled={f.implemented === false}
+                  onChange={(v) => toggleFlag(f.name, v)}
+                />
               </div>
             ))}
             <div className="text-sub" style={{ fontSize: 11, marginTop: 8 }}>
-              「用」是该功能被真实调用的次数，避免配置了却没人用的死功能。
+              「用」是该功能被真实调用的次数；标了「未接入」的开关当前不影响实机（等执行器接上），避免误以为生效。
             </div>
           </Card>
         </Col>

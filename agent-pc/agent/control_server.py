@@ -86,7 +86,11 @@ def _handler(state: _State):
         def do_POST(self) -> None:  # noqa: N802
             body = self._body()
             try:
+                from . import activity
+
                 path = self.path.split("?")[0]
+                if path in ("/home", "/nudge", "/click", "/press", "/tap", "/tap_counts"):
+                    activity.note_calib(25.0)
                 with state.lock:
                     if path == "/state":
                         state.reload()

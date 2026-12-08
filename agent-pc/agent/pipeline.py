@@ -323,6 +323,12 @@ class Pipeline:
         不在白名单的群，连 OCR 正文都不做，避免任何误判。
         """
         self.stats.polls += 1
+        from . import activity
+
+        if activity.busy():
+            if self.stats.polls % 20 == 1:
+                log.info("指针校准中，暂停自动处理")
+            return False
         if self.stats.polls % 20 == 1:
             self._reload_groups_if_changed()
             self._reload_config_if_changed()
@@ -347,6 +353,16 @@ class Pipeline:
 
         title = self.session.title_text(frame)
         spec = self.registry.resolve_group(title)
+        if spec is None:
+            # 不在白名单群：如果校准过指针，偶尔尝试自动回到/进入目标群
+            targets = self.registry.enabled
+            nav = getattr(self.session, "navigate_to_group", None)
+            if targets and nav is not None and time.time() - getattr(self, "_last_nav", 0.0) > 20:
+                self._last_nav = time.time()
+                if nav(targets[0].name):
+                    frame = self.session.fresh_frame()
+                    title = self.session.title_text(frame)
+                    spec = self.registry.resolve_group(title)
         if spec is None:
             self.stats.skipped += 1
             if self.stats.polls % 60 == 1:

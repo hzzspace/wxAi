@@ -349,8 +349,34 @@ class IosSession:
         return None
 
     def ensure_group(self, name: str) -> bool:
-        # iPhone 由人工停在目标群；PC 只校验标题
-        return True
+        """尽量自动进入目标群；没校准指针时退化为「只校验、不操作」。"""
+        title = self.title_text()
+        if title and (name in title or title in name):
+            return True
+        if not self._calib_obj().ready() or not self._anchor("chatBack"):
+            return False
+        return self.navigate_to_group(name)
+
+    def navigate_to_group(self, name: str) -> bool:
+        if not self._calib_obj().ready() or not self._anchor("chatBack"):
+            return False
+        title = (self.title_text() or "").strip()
+        # 不在会话列表就先返回列表
+        if title and "微信" not in title and "WeChat" not in title:
+            if self._tap_anchor("chatBack"):
+                time.sleep(0.7)
+        frame = self.fresh_frame()
+        for text, rect in self._ocr_region(frame, 0.08, 0.88):
+            t = text.strip()
+            if t and (t == name or t.startswith(name)) and len(t) <= 24:
+                if self._tap_px(rect.cx, rect.cy):
+                    time.sleep(0.8)
+                    actual = self.title_text() or ""
+                    if name in actual or actual in name:
+                        log.info("已进入群「%s」", name)
+                        return True
+        log.info("会话列表里没找到群「%s」（需要校准 chatBack / 列表区域锚点）", name)
+        return False
 
     def verify_group(self, expected: str) -> None:
         actual = self.title_text()

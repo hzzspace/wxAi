@@ -50,11 +50,11 @@ DEFAULT_TIMING: dict[str, int] = {
 # 功能开关：enabled 表示是否启用；usage 由 orchestrator 在真实调用时累加。
 DEFAULT_FLAGS: dict[str, dict[str, Any]] = {
     "reverseAtSender": {"enabled": True, "usage": 0, "label": "反 @ 发送者"},
-    "hideKeyboardWhenIdle": {"enabled": True, "usage": 0, "label": "空闲不弹键盘"},
-    "autoScrollFind": {"enabled": True, "usage": 0, "label": "列表上下滑动找群"},
+    "hideKeyboardWhenIdle": {"enabled": True, "usage": 0, "label": "空闲不弹键盘", "implemented": False},
+    "autoScrollFind": {"enabled": False, "usage": 0, "label": "列表上下滑动找群", "implemented": False},
     "quickReplies": {"enabled": True, "usage": 0, "label": "固定快捷回复优先"},
     "aiReply": {"enabled": True, "usage": 0, "label": "知识库 AI 回复"},
-    "backToList": {"enabled": True, "usage": 0, "label": "处理完返回列表"},
+    "backToList": {"enabled": False, "usage": 0, "label": "处理完返回列表", "implemented": False},
 }
 
 STATUSES = ("pending", "running", "done", "failed", "skipped")
@@ -181,6 +181,7 @@ def feature_flags() -> list[dict[str, Any]]:
                 "label": meta["label"],
                 "enabled": saved[name]["enabled"],
                 "usage": usage,
+                "implemented": bool(meta.get("implemented", True)),
             }
         )
     return out
