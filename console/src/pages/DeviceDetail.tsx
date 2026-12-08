@@ -252,7 +252,7 @@ export default function DeviceDetail() {
     <Card size="small" title="链路状态" style={{ borderRadius: 12 }}>
       {[
         ['PC ↔ iPhone（画面）', live, live ? '实时' : status?.frameConnected ? '已连但无帧' : '未连'],
-        ['PC ↔ ESP32（WiFi/TCP）', !!esp32.connected, pcEspText],
+        ['PC ↔ ESP32（USB 串口）', !!esp32.connected, pcEspText],
         ['ESP32 ↔ iPhone（BLE HID）', esp32.ble === true, bleText],
         ['iPhone 键盘扩展', (status?.keyboardClients ?? 0) > 0, `${status?.keyboardClients ?? 0} 个`],
       ].map(([label, ok, text]) => (
