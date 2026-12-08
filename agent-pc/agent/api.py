@@ -111,7 +111,16 @@ class EventClient:
             citations=len(answer.get("citations") or []),
         )
 
-    def enqueue(self, group: str, group_id: str, sender: str, text: str, matched: str = "") -> dict | None:
+    def enqueue(
+        self,
+        group: str,
+        group_id: str,
+        sender: str,
+        text: str,
+        matched: str = "",
+        dedupe_key: str = "",
+        seen_at: float = 0.0,
+    ) -> dict | None:
         """命中触发词时，把这条消息放进巡检队列（有序、可标记完成）。"""
         try:
             data = _post(
@@ -122,6 +131,8 @@ class EventClient:
                     "sender": sender,
                     "text": text,
                     "matched": matched,
+                    "dedupeKey": dedupe_key,
+                    "seenAt": seen_at,
                 },
                 timeout=self.timeout,
             )
@@ -129,3 +140,14 @@ class EventClient:
         except ApiError as exc:
             log.debug("入队失败（不影响主流程）：%s", exc)
             return None
+
+    def set_status(self, qid: str, status: str, *, error: str = "", reply: str = "") -> None:
+        """把 pipeline 的实际处理结果回写到队列，避免一直 pending。"""
+        try:
+            _post(
+                f"{self.base_url}/api/v1/inspect/queue/{qid}/status",
+                {"status": status, "error": error, "reply": reply},
+                timeout=self.timeout,
+            )
+        except ApiError as exc:
+            log.debug("巡检状态回写失败：%s", exc)

@@ -77,7 +77,8 @@ class Pipeline:
     events: EventClient | None = None
     registry: Registry = field(default_factory=lambda: Registry(strict=True))
     stats: Stats = field(default_factory=Stats)
-    seen: set[str] = field(default_factory=set)
+    # 消息签名 -> 最后一次在屏幕上看到的时间（用于去重，同时允许同一句话隔一段时间再发）
+    seen: dict[str, float] = field(default_factory=dict)
     bucket: TokenBucket = field(init=False)
     last_group_at: dict[str, float] = field(default_factory=dict)
     consecutive_aborts: int = 0
@@ -172,6 +173,8 @@ class Pipeline:
         trace_id: str = "",
         reply_style: str = "quote",
         group_id: str = "",
+        seen_at: float = 0.0,
+        dedupe_key: str = "",
     ) -> dict:
         trace_id = trace_id or hashlib.sha1(f"{time.time()}:{question}".encode()).hexdigest()[:8]
         self.stats.at_events += 1
@@ -179,13 +182,24 @@ class Pipeline:
         if not self._should_answer(question):
             self.stats.skipped += 1
             return {"ok": False, "skipped": "trigger", "traceId": trace_id}
+        qid = ""
         if self.events:
             matched = next(
                 (t for t in (getattr(self.cfg, "trigger_keywords", []) or []) if t and t in question), ""
             )
-            self.events.enqueue(group, group_id or group, "", question, matched)
+            qitem = self.events.enqueue(
+                group, group_id or group, "", question, matched,
+                dedupe_key=dedupe_key, seen_at=seen_at,
+            )
+            qid = (qitem or {}).get("id", "")
+
+        def mark(status: str, error: str = "", reply: str = "") -> None:
+            if qid and self.events:
+                self.events.set_status(qid, status, error=error, reply=reply)
+
         if not self._rate_limit(group):
             self.stats.skipped += 1
+            mark("skipped", "rate")
             return {"ok": False, "skipped": "rate", "traceId": trace_id}
 
         if self.events:
@@ -198,6 +212,7 @@ class Pipeline:
             log.error("Brain 调用失败：%s", exc)
             if self.events:
                 self.events.event("ERROR", "AI", f"Brain 失败：{exc}", trace_id)
+            mark("failed", str(exc))
             return {"ok": False, "error": str(exc), "traceId": trace_id}
 
         decision = answer.get("decision", "abstain")
@@ -208,6 +223,7 @@ class Pipeline:
                 self.events.event(
                     "WARN", "AI", f"[{group}] {decision}: {answer.get('reason') or answer.get('issues')}", trace_id
                 )
+            mark("skipped", decision)
             return {"ok": True, "decision": decision, "answer": answer, "traceId": trace_id}
 
         try:
@@ -220,21 +236,35 @@ class Pipeline:
                 self.events.event("ERROR", "执行", f"发送中止：{exc}", trace_id)
             if self.consecutive_aborts >= 3:
                 raise SafetyAbort("连续 3 次发送中止，自动停止以防事故") from exc
+            mark("failed", str(exc))
             return {"ok": False, "error": str(exc), "traceId": trace_id}
 
         self.consecutive_aborts = 0
         self.stats.answered += 1
+        mark("done", reply=str(answer.get("text") or ""))
         if self.events:
             self.events.reply_sent(group, question, answer, trace_id)
         return {"ok": True, "decision": "answer", "answer": answer, "sent": sent, "traceId": trace_id}
 
-    def handle_quick(self, qr: QuickReply, spec: GroupSpec, line: ChatLine) -> dict:
+    def handle_quick(
+        self,
+        qr: QuickReply,
+        spec: GroupSpec,
+        line: ChatLine,
+        seen_at: float = 0.0,
+        dedupe_key: str = "",
+    ) -> dict:
         """固定快捷回复：不调 Brain，直接走与 AI 回复相同的安全发送链路。"""
         trace_id = hashlib.sha1(f"quick:{time.time()}:{qr.match}".encode()).hexdigest()[:8]
         self.stats.at_events += 1
         self.stats.quick_hits += 1
+        qid = ""
         if self.events:
-            self.events.enqueue(spec.name, spec.id, "", line.text, qr.match)
+            qitem = self.events.enqueue(
+                spec.name, spec.id, "", line.text, qr.match,
+                dedupe_key=dedupe_key, seen_at=seen_at,
+            )
+            qid = (qitem or {}).get("id", "")
         # 固定快捷回复是确定性的，不受单群间隔限制（否则连续两条会被跳过）
 
         text = qr.reply.strip()
@@ -260,10 +290,14 @@ class Pipeline:
                 self.events.event("ERROR", "执行", f"快捷回复中止：{exc}", trace_id)
             if self.consecutive_aborts >= 3:
                 raise SafetyAbort("连续 3 次发送中止，自动停止以防事故") from exc
+            if qid and self.events:
+                self.events.set_status(qid, "failed", error=str(exc))
             return {"ok": False, "error": str(exc), "traceId": trace_id}
 
         self.consecutive_aborts = 0
         self.stats.answered += 1
+        if qid and self.events:
+            self.events.set_status(qid, "done", reply=text)
         if self.events:
             self.events.reply_sent(spec.name, line.text, answer, trace_id)
         return {"ok": True, "decision": "answer", "quick": True, "answer": answer, "sent": sent, "traceId": trace_id}
@@ -309,25 +343,33 @@ class Pipeline:
         lines = self.session.read_lines(frame)
         target: ChatLine | None = None
         allow_self = bool(getattr(self.cfg, "dry_run", False) and getattr(self.cfg, "allow_self_dry_run", False))
+        now = time.time()
         # 真实发送模式启动时忽略历史消息，避免回复停机期间的旧消息；
         # dry-run 不做这个保护，方便直接用当前最新消息做链路测试（不发出去）。
         if not getattr(self.cfg, "dry_run", True) and not self._self_seeded:
             for line in lines:
-                self.seen.add(line.signature)
+                self.seen[line.signature] = now
             self._self_seeded = True
             log.info("启动保护：已忽略 %d 条历史消息，只处理启动后的新消息", len(lines))
             return False
-        for line in reversed(lines):
-            if (line.is_self and not allow_self) or line.signature in self.seen:
+        for line in lines:
+            if line.is_self and not allow_self:
+                continue
+            last = self.seen.get(line.signature)
+            # 同一句话仍在屏幕上：续期，避免滚动时被当成新消息重复回复；
+            # 超过 5 分钟再次出现则视为新消息（不漏队）。
+            if last is not None and now - last < 300:
+                self.seen[line.signature] = now
                 continue
             target = line
             break
         if target is None:
             return False
 
-        self.seen.add(target.signature)
+        self.seen[target.signature] = now
         if len(self.seen) > 5000:
-            self.seen = set(list(self.seen)[-2000:])
+            keep = sorted(self.seen.items(), key=lambda kv: kv[1])[-2000:]
+            self.seen = dict(keep)
 
         if spec.require_at and not any(t and t in target.text for t in spec.triggers):
             log.debug("[%s] 未命中触发词 %s，忽略：%s", spec.name, spec.triggers, target.text[:40])
@@ -336,9 +378,12 @@ class Pipeline:
         log.info("[%s] 收到：%s", spec.name, target.text[:80])
         qr = spec.match_quick_reply(target.text)
         if qr is not None:
-            self.handle_quick(qr, spec, target)
+            self.handle_quick(qr, spec, target, seen_at=frame.ts, dedupe_key=target.signature)
             return True
-        self.handle(target.text, spec.name, line=target, reply_style=spec.reply_style, group_id=spec.id)
+        self.handle(
+            target.text, spec.name, line=target, reply_style=spec.reply_style,
+            group_id=spec.id, seen_at=frame.ts, dedupe_key=target.signature,
+        )
         return True
 
     def run_forever(self, max_idle_polls: int | None = None) -> None:

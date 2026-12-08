@@ -169,10 +169,6 @@ class IosSession:
     def read_lines(self, frame: Frame | None = None) -> list[ChatLine]:
         frame = frame or self.frame()
         self._reload_profile()
-        # 帧序号没变：不重复 OCR
-        if self._last_seq >= 0 and getattr(self, "_last_read_seq", -1) == self._last_seq:
-            return []
-        self._last_read_seq = self._last_seq
 
         rect = self.profile.pixels(self.profile.chat, frame.width, frame.height)
         crop = crop_frame(frame, rect)

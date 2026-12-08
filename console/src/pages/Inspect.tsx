@@ -22,6 +22,7 @@ import {
   ThunderboltOutlined,
   ClockCircleOutlined,
 } from '@ant-design/icons';
+import { Popconfirm } from 'antd';
 
 const API = 'http://127.0.0.1:8000/api/v1';
 
@@ -138,6 +139,16 @@ export default function Inspect() {
     }
   };
 
+  const clearAll = async () => {
+    try {
+      await fetch(`${API}/inspect/queue?all=true`, { method: 'DELETE' });
+      message.success('队列已清空');
+      load();
+    } catch {
+      message.error('清空失败');
+    }
+  };
+
   return (
     <>
       <div className="page-title">
@@ -152,6 +163,11 @@ export default function Inspect() {
           <Button icon={<DeleteOutlined />} danger onClick={clearFinished}>
             清理已完成
           </Button>
+          <Popconfirm title="清空整个队列（含待处理）？" onConfirm={clearAll} okText="清空" cancelText="取消">
+            <Button danger type="primary" icon={<DeleteOutlined />}>
+              清空队列
+            </Button>
+          </Popconfirm>
         </Space>
       </div>
 

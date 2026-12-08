@@ -225,14 +225,27 @@ def enqueue(
     text: str,
     matched: str = "",
     priority: int = 0,
+    dedupe_key: str = "",
+    seen_at: float = 0.0,
 ) -> dict[str, Any]:
-    """命中触发词时入队。同一群 + 同一发送者 + 同一文本在 30s 内去重。"""
+    """命中触发词时入队。
+
+    - 有 dedupe_key：按 key 永久去重（同一条消息只入队一次，不重复）。
+    - 无 key：退回 30s 同群+发送者+文本去重。
+    - createdAt 用「首次看到的时间」(seen_at)，保证按先后排序。
+    """
     _ensure_loaded()
     now = time.time()
-    key = (group_id, sender, text)
-    for item in _QUEUE:
-        if (item.get("groupId"), item.get("sender"), item.get("text")) == key and now - item.get("createdAt", 0) < 30:
-            return item
+    if dedupe_key:
+        # 同一条消息（签名）在 5 分钟内只入队一次：既防重复入队，也允许同一句话隔一段时间再发。
+        for item in _QUEUE:
+            if item.get("dedupeKey") == dedupe_key and now - item.get("createdAt", 0) < 300:
+                return item
+    else:
+        key = (group_id, sender, text)
+        for item in _QUEUE:
+            if (item.get("groupId"), item.get("sender"), item.get("text")) == key and now - item.get("createdAt", 0) < 30:
+                return item
     item = {
         "id": f"q_{uuid.uuid4().hex[:8]}",
         "groupId": group_id,
@@ -242,7 +255,8 @@ def enqueue(
         "matched": matched,
         "status": "pending",
         "priority": int(priority),
-        "createdAt": now,
+        "createdAt": float(seen_at) if seen_at else now,
+        "dedupeKey": dedupe_key,
         "startedAt": None,
         "finishedAt": None,
         "steps": [],
@@ -304,6 +318,14 @@ def clear_finished() -> int:
     _QUEUE[:] = [x for x in _QUEUE if x.get("status") in ("pending", "running")]
     _persist()
     return before - len(_QUEUE)
+
+
+def clear_all() -> int:
+    _ensure_loaded()
+    n = len(_QUEUE)
+    _QUEUE.clear()
+    _persist()
+    return n
 
 
 def queue_summary() -> dict[str, int]:

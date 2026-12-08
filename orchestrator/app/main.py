@@ -1031,6 +1031,8 @@ class EnqueueBody(BaseModel):
     text: str = ""
     matched: str = ""
     priority: int = 0
+    dedupeKey: str = ""
+    seenAt: float = 0.0
 
 
 @app.post("/api/v1/inspect/enqueue")
@@ -1042,6 +1044,8 @@ async def inspect_enqueue(body: EnqueueBody):
         text=body.text,
         matched=body.matched,
         priority=body.priority,
+        dedupe_key=body.dedupeKey,
+        seen_at=body.seenAt,
     )
     await hub.broadcast("inspect", {"event": "enqueue", "item": item})
     return {"code": 0, "data": item}
@@ -1087,8 +1091,8 @@ async def inspect_step(qid: str, body: StepBody):
 
 
 @app.delete("/api/v1/inspect/queue")
-async def inspect_clear():
-    removed = insp.clear_finished()
+async def inspect_clear(all: bool = False):
+    removed = insp.clear_all() if all else insp.clear_finished()
     return {"code": 0, "data": {"removed": removed}}
 
 
