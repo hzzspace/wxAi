@@ -1,0 +1,77 @@
+name: wxAi
+options:
+  bundleIdPrefix: com.wxai
+  deploymentTarget:
+    iOS: "15.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    TARGETED_DEVICE_FAMILY: "1"
+    IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+    GENERATE_INFOPLIST_FILE: "NO"
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: ""
+
+targets:
+  wxAi:
+    type: application
+    platform: iOS
+    sources:
+      - path: wxAi
+        excludes:
+          - Info.plist
+          - "*.entitlements"
+      - path: Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.wxai.bridge
+        PRODUCT_NAME: wxAi
+        INFOPLIST_FILE: wxAi/Info.plist
+        CODE_SIGN_ENTITLEMENTS: wxAi/wxAi.entitlements
+    dependencies:
+      - target: wxAiBroadcast
+        embed: true
+      - target: wxAiKeyboard
+        embed: true
+
+  wxAiBroadcast:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: wxAiBroadcast
+        excludes:
+          - Info.plist
+          - "*.entitlements"
+      - path: Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.wxai.bridge.broadcast
+        PRODUCT_NAME: wxAiBroadcast
+        INFOPLIST_FILE: wxAiBroadcast/Info.plist
+        CODE_SIGN_ENTITLEMENTS: wxAiBroadcast/wxAiBroadcast.entitlements
+
+  wxAiKeyboard:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: wxAiKeyboard
+        excludes:
+          - Info.plist
+          - "*.entitlements"
+      - path: Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.wxai.bridge.keyboard
+        PRODUCT_NAME: wxAiKeyboard
+        INFOPLIST_FILE: wxAiKeyboard/Info.plist
+        CODE_SIGN_ENTITLEMENTS: wxAiKeyboard/wxAiKeyboard.entitlements
+
+schemes:
+  wxAi:
+    build:
+      targets:
+        wxAi: all
+    run:
+      config: Debug

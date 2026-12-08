@@ -1,0 +1,91 @@
+{
+  "id": "ios_iphone12",
+  "platform": "ios",
+  "model": "iPhone 12",
+  "orientation": "portrait",
+
+  "capture": {
+    "type": "uvc",
+    "deviceIndex": 1,
+    "width": 1920,
+    "height": 1080,
+    "fps": 30,
+    "contentRect": { "x": 710, "y": 0, "w": 499, "h": 1080 },
+    "note": "contentRect 必须用校准页重新采集；不同采集卡/转接头黑边不同"
+  },
+
+  "control": {
+    "type": "ble_hid",
+    "name": "wxAi-Bridge",
+    "keyboard": true,
+    "mouse": "relative",
+    "homingCorner": "top-left",
+    "moveCurve": "calibrated",
+    "note": "iOS 蓝牙鼠标是相对指针；先归零再按标定曲线移动，点击前截图确认"
+  },
+
+  "stateDetect": {
+    "template": "ios/kb_top.png",
+    "roi": { "x": 0.0, "y": 0.55, "w": 1.0, "h": 0.15 },
+    "threshold": 0.80,
+    "openState": "keyboard_open",
+    "closedState": "keyboard_closed"
+  },
+
+  "states": {
+    "keyboard_closed": {
+      "chat":  { "x": 0.00, "y": 0.09, "w": 1.00, "h": 0.77 },
+      "input": { "x": 0.00, "y": 0.86, "w": 1.00, "h": 0.08 },
+      "send":  { "x": 0.90, "y": 0.86, "w": 0.09, "h": 0.08 },
+      "plus":  { "x": 0.91, "y": 0.86, "w": 0.08, "h": 0.08 },
+      "convList": { "x": 0.00, "y": 0.10, "w": 1.00, "h": 0.80 }
+    },
+    "keyboard_open": {
+      "chat":  { "x": 0.00, "y": 0.09, "w": 1.00, "h": 0.43 },
+      "input": { "x": 0.00, "y": 0.52, "w": 1.00, "h": 0.08 },
+      "send":  { "x": 0.90, "y": 0.52, "w": 0.09, "h": 0.08 },
+      "plus":  { "x": 0.91, "y": 0.52, "w": 0.08, "h": 0.08 },
+      "keyboard": { "x": 0.00, "y": 0.60, "w": 1.00, "h": 0.40 },
+      "convList": { "x": 0.00, "y": 0.10, "w": 1.00, "h": 0.42 }
+    }
+  },
+
+  "templates": {
+    "kbTop": "ios/kb_top.png",
+    "sendBtn": "ios/send_btn.png",
+    "plusBtn": "ios/plus_btn.png",
+    "inputCaret": "ios/input_caret.png"
+  },
+
+  "textInput": {
+    "method": "keyboard_extension",
+    "fallback": "ble_pinyin",
+    "extensionName": "wxAi Keyboard",
+    "host": "127.0.0.1",
+    "port": 8770,
+    "note": "键盘扩展通过 WiFi 收文本并 insertText；未安装时降级为 BLE 拼音"
+  },
+
+  "send": {
+    "method": "enter_key",
+    "fallback": "tap_send_btn",
+    "verify": "input_empty_and_bubble",
+    "note": "先测试微信 iOS 键盘回车是否直接发送；不稳定则点击发送按钮"
+  },
+
+  "timing": {
+    "tapDelayMs": 120,
+    "afterFocusMs": 250,
+    "afterPasteMs": 300,
+    "afterSendMs": 500,
+    "pollIntervalMs": 500,
+    "stateDetectEveryMs": 1000
+  },
+
+  "calibration": {
+    "referenceWidth": 499,
+    "referenceHeight": 1080,
+    "lastCalibratedAt": "",
+    "dpiScale": 1.0
+  }
+}

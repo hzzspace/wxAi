@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Node / 前端
+node_modules/
+dist/
+*.local
+
+# ESP-IDF
+firmware/esp32s3/build/
+firmware/esp32s3/sdkconfig
+firmware/esp32s3/sdkconfig.old
+firmware/esp32s3/managed_components/
+firmware/esp32s3/dependencies.lock
+
+# 本地配置与密钥（示例文件 *.example.json 需要提交）
+agent-pc/config.json
+agent-pc/calibration.json
+agent-pc/groups.json
+agent-pc/logs/
+runtime/
+agent-pc/artifacts/
+tools/ffmpeg/
+tools/mediamtx/
+tools/gh/
+.env
+.env.*
+
+# 系统
+.DS_Store
+Thumbs.db

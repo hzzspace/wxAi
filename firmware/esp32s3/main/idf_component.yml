@@ -1,0 +1,5 @@
+dependencies:
+  idf: ">=5.1"
+  # 固定 1.4.x：本工程通过 tud_* 回调提供描述符（NULL descriptor 模式），
+  # esp_tinyusb 2.x 改了配置结构，升级前先回归 USB 枚举。
+  espressif/esp_tinyusb: "~1.4.4"

@@ -1,0 +1,62 @@
+{
+  "id": "ios_iphone12_app",
+  "platform": "ios",
+  "model": "iPhone 12",
+  "orientation": "portrait",
+
+  "capture": {
+    "type": "ios_app",
+    "wsUrl": "ws://0.0.0.0:8770",
+    "mode": "ocr_json",
+    "fallback": "jpeg",
+    "jpegFps": 2,
+    "note": "wxAi Broadcast Extension 推 JSON（端侧 Vision OCR）；失败时降级 JPEG 给 PC OCR"
+  },
+
+  "control": {
+    "type": "ble_hid",
+    "name": "wxAi-Bridge",
+    "transport": "serial",
+    "serialPort": "COM5",
+    "baud": 115200,
+    "mouse": "relative",
+    "homingCorner": "top-left"
+  },
+
+  "textInput": {
+    "method": "keyboard_extension",
+    "wsUrl": "ws://0.0.0.0:8771",
+    "extensionName": "wxAi Keyboard",
+    "fallback": "ble_pinyin"
+  },
+
+  "stateDetect": {
+    "source": "app",
+    "template": "ios/kb_top.png",
+    "threshold": 0.80,
+    "openState": "keyboard_open",
+    "closedState": "keyboard_closed"
+  },
+
+  "states": {
+    "keyboard_closed": {
+      "chat":  { "x": 0.00, "y": 0.08, "w": 1.00, "h": 0.78 },
+      "input": { "x": 0.00, "y": 0.86, "w": 1.00, "h": 0.08 },
+      "send":  { "x": 0.90, "y": 0.86, "w": 0.09, "h": 0.08 }
+    },
+    "keyboard_open": {
+      "chat":  { "x": 0.00, "y": 0.08, "w": 1.00, "h": 0.44 },
+      "input": { "x": 0.00, "y": 0.52, "w": 1.00, "h": 0.08 },
+      "send":  { "x": 0.90, "y": 0.52, "w": 0.09, "h": 0.08 }
+    }
+  },
+
+  "timing": {
+    "tapDelayMs": 120,
+    "afterFocusMs": 300,
+    "afterInsertMs": 200,
+    "afterSendMs": 500,
+    "pollIntervalMs": 400,
+    "reconnectMs": 3000
+  }
+}

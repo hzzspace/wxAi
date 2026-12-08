@@ -1,0 +1,622 @@
+"""wxAi Orchestrator — 账号池 / 群组 / 流程 / 日志 / 指标 的最小可运行实现。
+
+仅使用内存存储，便于 M0/M1 联调。生产替换为 PostgreSQL + Redis 即可，
+接口契约与 docs/08 保持一致。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import os
+import time
+import uuid
+from collections import deque
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
+from pydantic import BaseModel
+
+# ----------------------------------------------------------------------------
+# 内存数据
+# ----------------------------------------------------------------------------
+
+ACCOUNTS = [
+    {"id": "acc_1", "name": "胡了", "wxNick": "胡了", "version": "4.2.1.11", "status": "offline",
+     "risk": 0, "weight": 100, "sentToday": 0, "quota": 800, "device": "WXAI-ESP32S3", "groups": 1,
+     "dryRun": True},
+]
+
+GROUPS = [
+    {"id": "g_firmware", "title": "固件群", "account": "胡了", "trigger": "仅 @",
+     "keywords": ["@胡了"], "policy": "Zoho KB · 白名单", "rate": "6/分",
+     "status": "online", "convKey": "firmware", "aiTag": True, "quickReplies": []},
+]
+
+# 群白名单的唯一事实源：agent-pc/groups.json。
+# 控制台改群 → 写回该文件 → agent-pc 热加载，避免「控制台改了但机器人没变」。
+GROUPS_FILE = Path(__file__).resolve().parents[2] / "agent-pc" / "groups.json"
+
+
+def _group_from_raw(g: dict, account: str, index: int) -> dict:
+    title = str(g.get("name") or g.get("title") or f"群{index}")
+    require_at = bool(g.get("requireAt", True))
+    return {
+        "id": str(g.get("id") or f"g_{index}"),
+        "title": title,
+        "account": str(g.get("account") or account),
+        "trigger": "仅 @" if require_at else "全部消息",
+        "keywords": list(g.get("triggers") or g.get("keywords") or []),
+        "policy": str(g.get("policy") or "Zoho KB · 白名单"),
+        "rate": str(g.get("rate") or "6/分"),
+        "status": "online" if bool(g.get("enabled", True)) else "paused",
+        "convKey": str(g.get("convKey") or g.get("id") or index),
+        "aiTag": bool(g.get("aiTag", True)),
+        "quickReplies": list(g.get("quickReplies") or []),
+    }
+
+
+def _load_groups() -> list[dict]:
+    if not GROUPS_FILE.exists():
+        return GROUPS
+    try:
+        raw = json.loads(GROUPS_FILE.read_text("utf-8"))
+        account = str((raw.get("account") or {}).get("nickname") or "胡了")
+        items = raw.get("groups") or []
+        return [_group_from_raw(g, account, i) for i, g in enumerate(items)]
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"[groups] 读取 {GROUPS_FILE} 失败，使用内存默认值：{exc}")
+        return GROUPS
+
+
+def _save_groups() -> None:
+    """把控制台的群配置写回 agent-pc/groups.json，保留采集到的三重特征。"""
+    try:
+        raw = json.loads(GROUPS_FILE.read_text("utf-8")) if GROUPS_FILE.exists() else {}
+    except (OSError, json.JSONDecodeError):
+        raw = {}
+    raw.setdefault("version", 1)
+    raw.setdefault("strict", True)
+    account = str((raw.get("account") or {}).get("nickname") or "胡了")
+    raw["account"] = {"nickname": account}
+    existing = {str(g.get("id")): g for g in (raw.get("groups") or [])}
+    out = []
+    for g in GROUPS:
+        item = dict(existing.get(str(g["id"]), {}))
+        item.update(
+            {
+                "id": g["id"],
+                "name": g["title"],
+                "enabled": g["status"] == "online",
+                "triggers": list(g.get("keywords") or []),
+                "requireAt": g.get("trigger") != "全部消息",
+                "policy": g.get("policy"),
+                "rate": g.get("rate"),
+                "aiTag": bool(g.get("aiTag", True)),
+                "quickReplies": list(g.get("quickReplies") or []),
+                "convKey": g.get("convKey"),
+            }
+        )
+        item.setdefault("aliases", [])
+        item.setdefault("memberCount", None)
+        item.setdefault("avatarHash", "")
+        item.setdefault("replyStyle", "quote")
+        item.setdefault("note", "由控制台创建；建议先校准头像 dHash 与成员数")
+        out.append(item)
+    raw["groups"] = out
+    GROUPS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = GROUPS_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(raw, ensure_ascii=False, indent=2), "utf-8")
+    tmp.replace(GROUPS_FILE)
+
+
+GROUPS = _load_groups()
+
+DEVICES = [
+    {"id": "WXAI-ESP32S3", "serial": "cc:ba:97:0d:ad:40", "account": "胡了", "fw": "未烧录",
+     "online": False, "rtt": 0, "cpu": 0, "model": "ESP32-S3 (QFN56, 8MB PSRAM, COM5)"},
+]
+
+ALERTS: list[dict[str, Any]] = []
+
+RUNS: dict[str, dict[str, Any]] = {}
+LOGS: deque[dict] = deque(maxlen=1000)
+
+# ---- iPhone 瘦客户端桥接 ----
+IOS_TOKEN = os.environ.get("WXAI_IOS_TOKEN", "wxai-local")
+IOS_LATEST: dict[str, Any] = {}
+IOS_FRAME_CONNECTED = False
+IOS_KEYBOARD: set[WebSocket] = set()
+
+# 流程节点（与前端 workflowData.ts 对齐）
+WF_NODES = [
+    ("n1", "trigger.atBadge", "监听 @ 角标", "每 300ms · 会话列表"),
+    ("n2", "perceive.locateLayout", "定位窗口布局", "锚点模板 · 阈值 0.85"),
+    ("n3", "perceive.readConversation", "读取会话新消息", "OCR · 最多 10 条"),
+    ("n4", "logic.if", "是否 @我 / 触发词", "isAtMe || keyword"),
+    ("n5", "ai.callAgent", "调用知识库 Agent", "Zoho · 8s · 强制引用"),
+    ("n6", "ai.guard", "输出护栏", "数字/实体/承诺/隐私"),
+    ("n7", "act.findAnchor", "定位输入框", "feature=input_box"),
+    ("n8", "act.click", "点击输入框", "绝对坐标 · 校验"),
+    ("n9", "act.paste", "粘贴回复", "剪贴板 · Ctrl+V"),
+    ("n10", "act.mention", "引用/@ 发送者", "弹层识别 · 二次校验"),
+    ("n11", "act.send", "发送并校验", "Enter · inputEmpty"),
+]
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+# ----------------------------------------------------------------------------
+# WebSocket hub
+# ----------------------------------------------------------------------------
+
+class Hub:
+    def __init__(self) -> None:
+        self.clients: set[WebSocket] = set()
+        self.lock = asyncio.Lock()
+
+    async def connect(self, ws: WebSocket) -> None:
+        await ws.accept()
+        async with self.lock:
+            self.clients.add(ws)
+
+    async def disconnect(self, ws: WebSocket) -> None:
+        async with self.lock:
+            self.clients.discard(ws)
+
+    async def broadcast(self, channel: str, data: Any) -> None:
+        msg = json.dumps({"ch": channel, "ts": int(time.time() * 1000), "data": data},
+                         ensure_ascii=False)
+        dead: list[WebSocket] = []
+        async with self.lock:
+            clients = list(self.clients)
+        for ws in clients:
+            try:
+                await ws.send_text(msg)
+            except Exception:
+                dead.append(ws)
+        if dead:
+            async with self.lock:
+                for ws in dead:
+                    self.clients.discard(ws)
+
+
+hub = Hub()
+
+def make_log(level: str, node: str, msg: str, account: str = "胡了") -> dict:
+    log = {
+        "id": f"log_{uuid.uuid4().hex[:12]}",
+        "ts": int(time.time() * 1000),
+        "level": level,
+        "account": account,
+        "node": node,
+        "msg": msg,
+        "traceId": uuid.uuid4().hex[:8],
+    }
+    LOGS.append(log)
+    return log
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # 不再生成任何模拟日志：日志只来自真实 agent 事件 / 人工操作
+    yield
+
+
+app = FastAPI(title="wxAi Orchestrator", version="0.1.0", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ----------------------------------------------------------------------------
+# 基础
+# ----------------------------------------------------------------------------
+
+@app.get("/api/v1/health")
+async def health():
+    return {"code": 0, "data": {"status": "ok", "ts": now_iso(), "version": "0.1.0"}}
+
+
+@app.get("/api/v1/accounts")
+async def list_accounts():
+    return {"code": 0, "data": ACCOUNTS}
+
+
+@app.post("/api/v1/accounts/{acc_id}/{action}")
+async def account_action(acc_id: str, action: str):
+    acc = next((a for a in ACCOUNTS if a["id"] == acc_id), None)
+    if not acc:
+        raise HTTPException(404, "account not found")
+    if action == "pause":
+        acc["status"] = "paused"
+    elif action == "resume":
+        acc["status"] = "online"
+    else:
+        raise HTTPException(400, "unknown action")
+    await hub.broadcast("account", {"id": acc_id, "status": acc["status"]})
+    return {"code": 0, "data": acc}
+
+
+@app.get("/api/v1/groups")
+async def list_groups():
+    return {"code": 0, "data": GROUPS}
+
+
+class GroupPatch(BaseModel):
+    keywords: list[str] | None = None
+    trigger: str | None = None
+    rate: str | None = None
+    status: str | None = None
+    aiTag: bool | None = None
+    policy: str | None = None
+    quickReplies: list[dict] | None = None
+
+
+class GroupCreate(BaseModel):
+    title: str
+    account: str = "胡了"
+    trigger: str = "仅 @"
+    keywords: list[str] = []
+    policy: str = "Zoho KB · 白名单"
+    rate: str = "6/分"
+    status: str = "online"
+    aiTag: bool = True
+    quickReplies: list[dict] = []
+
+
+@app.post("/api/v1/groups")
+async def create_group(body: GroupCreate):
+    g = {
+        "id": f"g_{uuid.uuid4().hex[:6]}",
+        "convKey": f"new_{uuid.uuid4().hex[:4]}",
+        **body.model_dump(),
+    }
+    GROUPS.append(g)
+    _save_groups()
+    await hub.broadcast("group", g)
+    return {"code": 0, "data": g}
+
+
+@app.patch("/api/v1/groups/{gid}")
+async def patch_group(gid: str, body: GroupPatch):
+    g = next((x for x in GROUPS if x["id"] == gid), None)
+    if not g:
+        raise HTTPException(404, "group not found")
+    for k, v in body.model_dump(exclude_none=True).items():
+        g[k] = v
+    _save_groups()
+    await hub.broadcast("group", g)
+    return {"code": 0, "data": g}
+
+
+@app.delete("/api/v1/groups/{gid}")
+async def delete_group(gid: str):
+    g = next((x for x in GROUPS if x["id"] == gid), None)
+    if not g:
+        raise HTTPException(404, "group not found")
+    GROUPS.remove(g)
+    _save_groups()
+    await hub.broadcast("group", {"id": gid, "deleted": True})
+    return {"code": 0, "data": {"id": gid}}
+
+
+@app.get("/api/v1/devices")
+async def list_devices():
+    return {"code": 0, "data": DEVICES}
+
+
+@app.post("/api/v1/devices/{did}/{action}")
+async def device_action(did: str, action: str):
+    d = next((x for x in DEVICES if x["id"] == did), None)
+    if not d:
+        raise HTTPException(404, "device not found")
+    # 重启/OTA 必须由 ESP32 实机执行，后端不伪造结果
+    raise HTTPException(409, f"{action} 需通过 agent-pc/ESP32 实机执行")
+
+
+@app.get("/api/v1/alerts")
+async def list_alerts(acked: bool | None = None):
+    data = [a for a in ALERTS if acked is None or a["acked"] == acked]
+    return {"code": 0, "data": data}
+
+
+@app.post("/api/v1/alerts/{aid}/ack")
+async def ack_alert(aid: int):
+    a = next((x for x in ALERTS if x["id"] == aid), None)
+    if not a:
+        raise HTTPException(404, "alert not found")
+    a["acked"] = True
+    return {"code": 0, "data": a}
+
+
+# ----------------------------------------------------------------------------
+# 流程与运行
+# ----------------------------------------------------------------------------
+
+WORKFLOW = {
+    "id": "wf_at_reply",
+    "name": "@触发-知识库自动回复",
+    "version": 7,
+    "status": "published",
+    "nodes": [{"id": i, "kind": k, "name": n, "summary": s} for i, k, n, s in WF_NODES],
+    "edges": [
+        {"from": "n1", "to": "n2"}, {"from": "n2", "to": "n3"}, {"from": "n3", "to": "n4"},
+        {"from": "n4", "to": "n5", "label": "true"}, {"from": "n4", "to": "n12", "label": "false"},
+        {"from": "n5", "to": "n6"}, {"from": "n6", "to": "n7"}, {"from": "n7", "to": "n8"},
+        {"from": "n8", "to": "n9"}, {"from": "n9", "to": "n10"}, {"from": "n10", "to": "n11"},
+    ],
+}
+
+
+@app.get("/api/v1/workflows")
+async def list_workflows():
+    return {"code": 0, "data": [WORKFLOW]}
+
+
+@app.get("/api/v1/workflows/{wid}")
+async def get_workflow(wid: str):
+    if wid != WORKFLOW["id"]:
+        raise HTTPException(404, "workflow not found")
+    return {"code": 0, "data": WORKFLOW}
+
+
+class WorkflowDraft(BaseModel):
+    dsl: dict[str, Any]
+
+
+@app.put("/api/v1/workflows/{wid}/draft")
+async def save_draft(wid: str, body: WorkflowDraft):
+    WORKFLOW["draft"] = body.dsl
+    return {"code": 0, "data": {"saved": True}}
+
+
+@app.post("/api/v1/workflows/{wid}/publish")
+async def publish(wid: str):
+    WORKFLOW["version"] += 1
+    WORKFLOW["status"] = "published"
+    return {"code": 0, "data": {"version": WORKFLOW["version"]}}
+
+
+@app.post("/api/v1/runs")
+async def start_run():
+    """真实运行只能由 agent-pc 触发；控制台不允许凭空模拟一次「成功运行」。"""
+    raise HTTPException(
+        409,
+        "没有可用的真实执行通道：请用 agent-pc run --once 触发一次真实链路（日志会实时回传）",
+    )
+
+
+@app.get("/api/v1/runs/{run_id}")
+async def get_run(run_id: str):
+    if run_id not in RUNS:
+        raise HTTPException(404, "run not found")
+    return {"code": 0, "data": RUNS[run_id]}
+
+
+# ----------------------------------------------------------------------------
+# 日志 / 指标
+# ----------------------------------------------------------------------------
+
+@app.get("/api/v1/logs")
+async def list_logs(limit: int = 200):
+    items = list(LOGS)[-limit:]
+    items.reverse()
+    return {"code": 0, "data": items, "next": None, "limit": limit}
+
+
+@app.get("/api/v1/metrics/overview")
+async def metrics():
+    """指标全部从真实日志聚合；没有真实事件时就是 0，不造假数据。"""
+    answered = sum(1 for l in LOGS if "发送成功" in str(l.get("msg", "")))
+    triggers = sum(1 for l in LOGS if l.get("node") == "触发")
+    handoff = sum(1 for l in LOGS if str(l.get("msg", "")).startswith("handoff"))
+    errors = sum(1 for l in LOGS if l.get("level") in ("ERROR", "CRITICAL"))
+    ai_rate = round(answered / triggers * 100, 1) if triggers else 0.0
+    hours = [f"{i:02d}:00" for i in range(24)]
+    return {
+        "code": 0,
+        "data": {
+            "online": sum(1 for a in ACCOUNTS if a["status"] == "online"),
+            "total": len(ACCOUNTS),
+            "replies": answered,
+            "aiRate": ai_rate,
+            "human": handoff,
+            "p95": 0,
+            "errors": errors,
+            "triggers": triggers,
+            "traffic24h": {
+                "hours": hours,
+                "received": [0] * 24,
+                "replied": [0] * 24,
+                "p95": [0] * 24,
+            },
+        },
+    }
+
+
+# ----------------------------------------------------------------------------
+# Agent 事件（agent-pc → orchestrator，用于控制台实时日志）
+# ----------------------------------------------------------------------------
+
+@app.post("/api/v1/agent/heartbeat")
+async def agent_heartbeat(body: dict):
+    """agent-pc 存活上报：只有真实进程在跑，账号才显示在线。"""
+    account = body.get("account") or "胡了"
+    online = bool(body.get("online", True))
+    for a in ACCOUNTS:
+        if a["name"] == account or a["wxNick"] == account:
+            a["status"] = "online" if online else "offline"
+            a["lastSeen"] = now_iso()
+            a["dryRun"] = bool(body.get("dryRun", True))
+    for d in DEVICES:
+        if d.get("account") == account and "device" in body:
+            d["online"] = bool(body.get("device"))
+            d["fw"] = body.get("fw") or d.get("fw")
+            d["rtt"] = int(body.get("rtt") or 0)
+            d["cpu"] = int(body.get("cpu") or 0)
+    await hub.broadcast("account", {"name": account, "status": "online" if online else "offline"})
+    return {"code": 0, "data": {"account": account, "online": online}}
+
+
+class AgentEvent(BaseModel):
+    level: str = "INFO"
+    node: str = "执行"
+    msg: str = ""
+    account: str | None = None
+    traceId: str | None = None
+    group: str | None = None
+    tier: str | None = None
+    citations: int | None = None
+
+
+@app.post("/api/v1/agent/event")
+async def agent_event(body: AgentEvent):
+    log = make_log(body.level.upper(), body.node, body.msg, body.account or "胡了")
+    if body.traceId:
+        log["traceId"] = body.traceId
+    if body.group:
+        log["group"] = body.group
+    if body.tier:
+        log["tier"] = body.tier
+    if body.citations is not None:
+        log["citations"] = body.citations
+    await hub.broadcast("log", log)
+    return {"code": 0, "data": {"id": log["id"]}}
+
+
+class KeyboardSend(BaseModel):
+    text: str
+
+
+@app.websocket("/ws/ios/frame")
+async def ios_frame_ws(ws: WebSocket):
+    global IOS_FRAME_CONNECTED
+    await ws.accept()
+    if ws.query_params.get("token", "") != IOS_TOKEN:
+        await ws.close(code=1008)
+        return
+    device = ws.query_params.get("device", "iphone")
+    IOS_FRAME_CONNECTED = True
+    try:
+        while True:
+            raw = await ws.receive_text()
+            try:
+                msg = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if msg.get("type") != "frame":
+                continue
+            try:
+                jpeg = base64.b64decode(msg.get("jpeg", ""))
+            except (ValueError, TypeError):
+                continue
+            if not jpeg:
+                continue
+            meta = {
+                key: msg.get(key)
+                for key in ("seq", "ts", "width", "height", "cropX", "cropY", "cropW", "cropH", "note")
+            }
+            IOS_LATEST.clear()
+            IOS_LATEST.update(
+                {"device": device, "jpeg": jpeg, "meta": meta, "receivedAt": time.time()}
+            )
+            await hub.broadcast(
+                "ios",
+                {"device": device, **meta, "bytes": len(jpeg), "receivedAt": IOS_LATEST["receivedAt"]},
+            )
+    except WebSocketDisconnect:
+        pass
+    finally:
+        IOS_FRAME_CONNECTED = False
+
+
+@app.get("/api/v1/ios/status")
+async def ios_status():
+    meta = IOS_LATEST.get("meta") or {}
+    age = time.time() - IOS_LATEST["receivedAt"] if IOS_LATEST else None
+    return {
+        "code": 0,
+        "data": {
+            "frameConnected": IOS_FRAME_CONNECTED,
+            "keyboardClients": len(IOS_KEYBOARD),
+            "device": IOS_LATEST.get("device"),
+            "seq": meta.get("seq"),
+            "width": meta.get("width"),
+            "height": meta.get("height"),
+            "bytes": len(IOS_LATEST.get("jpeg") or b""),
+            "age": round(age, 2) if age is not None else None,
+            "receivedAt": IOS_LATEST.get("receivedAt"),
+        },
+    }
+
+
+@app.get("/api/v1/ios/frame.jpg")
+async def ios_frame_jpg():
+    jpeg = IOS_LATEST.get("jpeg")
+    if not jpeg:
+        raise HTTPException(404, "no frame")
+    return Response(
+        content=jpeg,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.post("/api/v1/ios/keyboard")
+async def ios_keyboard_send(body: KeyboardSend):
+    payload = json.dumps({"type": "insert", "text": body.text}, ensure_ascii=False)
+    sent = 0
+    dead = []
+    for ws in list(IOS_KEYBOARD):
+        try:
+            await ws.send_text(payload)
+            sent += 1
+        except Exception:  # noqa: BLE001
+            dead.append(ws)
+    for ws in dead:
+        IOS_KEYBOARD.discard(ws)
+    return {"code": 0, "data": {"sent": sent}}
+
+
+@app.websocket("/ws/ios/keyboard")
+async def ios_keyboard_ws(ws: WebSocket):
+    await ws.accept()
+    if ws.query_params.get("token", "") != IOS_TOKEN:
+        await ws.close(code=1008)
+        return
+    IOS_KEYBOARD.add(ws)
+    try:
+        await ws.send_text(json.dumps({"type": "hello"}, ensure_ascii=False))
+        while True:
+            await ws.receive_text()
+    except WebSocketDisconnect:
+        pass
+    finally:
+        IOS_KEYBOARD.discard(ws)
+
+
+@app.websocket("/ws")
+async def websocket(ws: WebSocket):
+    await hub.connect(ws)
+    try:
+        await ws.send_text(json.dumps({"ch": "hello", "data": {"ok": True}}, ensure_ascii=False))
+        while True:
+            raw = await ws.receive_text()
+            if raw == "ping":
+                await ws.send_text('{"ch":"pong"}')
+    except WebSocketDisconnect:
+        pass
+    finally:
+        await hub.disconnect(ws)

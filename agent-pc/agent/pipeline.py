@@ -1,0 +1,378 @@
+"""主循环：感知 → 触发 → Brain → 执行 → 校验 → 记录。
+
+安全策略：
+- 同一消息只处理一次（签名去重）
+- 单号速率 + 单群间隔双限速
+- 连续 3 次 SafetyAbort → 自动停止（不带着故障继续发）
+- 任何感知/链路异常都不猜、不重试危险动作，只记录并等待人工
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import time
+from collections import deque
+from dataclasses import dataclass, field
+
+from .api import ApiError, BrainClient, EventClient
+from .capture import CaptureError
+from .clipboard import ClipboardError
+from .config import AgentConfig
+from .esp32 import Esp32Link, LinkError
+from .groups import GroupSpec, QuickReply, Registry
+from .ocr import ChatLine
+from .wechat import Layout, SafetyAbort, WindowSession
+
+log = logging.getLogger("wxai.pipeline")
+
+IGNORE_PATTERNS = ("撤回了一条消息", "加入了群聊", "移出了群聊", "拍了拍", "以上是打招呼", "你已添加了")
+AI_TAG = "（本消息由 AI 助手生成）"
+
+
+def conv_key(group: str) -> str:
+    return hashlib.sha1(group.encode("utf-8")).hexdigest()[:12]
+
+
+class TokenBucket:
+    """滑动窗口限速。返回需要等待的秒数，由调用方决定 sleep 还是丢弃。"""
+
+    def __init__(self, per_minute: int):
+        self.per_minute = max(1, per_minute)
+        self.events: deque[float] = deque()
+
+    def _trim(self, now: float) -> None:
+        while self.events and now - self.events[0] >= 60:
+            self.events.popleft()
+
+    def wait_seconds(self) -> float:
+        now = time.time()
+        self._trim(now)
+        if len(self.events) < self.per_minute:
+            return 0.0
+        return max(0.0, 60 - (now - self.events[0]))
+
+    def take(self) -> None:
+        self.events.append(time.time())
+
+
+@dataclass
+class Stats:
+    polls: int = 0
+    at_events: int = 0
+    answered: int = 0
+    handoff: int = 0
+    skipped: int = 0
+    errors: int = 0
+    aborts: int = 0
+    quick_hits: int = 0
+
+
+@dataclass
+class Pipeline:
+    cfg: AgentConfig
+    session: WindowSession
+    brain: BrainClient
+    events: EventClient | None = None
+    registry: Registry = field(default_factory=lambda: Registry(strict=True))
+    stats: Stats = field(default_factory=Stats)
+    seen: set[str] = field(default_factory=set)
+    bucket: TokenBucket = field(init=False)
+    last_group_at: dict[str, float] = field(default_factory=dict)
+    consecutive_aborts: int = 0
+
+    def __post_init__(self) -> None:
+        self.bucket = TokenBucket(self.cfg.per_minute)
+        self._groups_mtime = self._groups_file_mtime()
+        self._cfg_mtime = self._config_file_mtime()
+        self._layout_mtime = self._layout_file_mtime()
+        self._self_seeded = False
+
+    def _layout_file_mtime(self) -> float:
+        try:
+            from pathlib import Path
+
+            return Path("calibration.json").stat().st_mtime
+        except OSError:
+            return 0.0
+
+    def _reload_layout_if_changed(self) -> None:
+        mtime = self._layout_file_mtime()
+        if not mtime or mtime == self._layout_mtime:
+            return
+        self._layout_mtime = mtime
+        new = Layout.load("calibration.json")
+        self.session.layout = new
+        if hasattr(self.session, "_reader"):
+            self.session._reader.layout = new
+            self.session._reader.invalidate()
+        log.info("校准布局已热加载（calibration.json）")
+
+    def _config_file_mtime(self) -> float:
+        try:
+            from pathlib import Path
+
+            return Path(getattr(self.cfg, "config_file", "config.json")).stat().st_mtime
+        except OSError:
+            return 0.0
+
+    def _reload_config_if_changed(self) -> None:
+        mtime = self._config_file_mtime()
+        if not mtime or mtime == self._cfg_mtime:
+            return
+        self._cfg_mtime = mtime
+        new = AgentConfig.load(getattr(self.cfg, "config_file", "config.json"))
+        for name in (
+            "read_self",
+            "allow_self_dry_run",
+            "per_minute",
+            "per_group_seconds",
+            "trigger_mode",
+            "ocr_min_conf",
+            "chat_ocr_ratio",
+            "read_left_ratio",
+        ):
+            setattr(self.cfg, name, getattr(new, name))
+        if hasattr(self.session, "cfg"):
+            self.session.cfg = self.cfg
+        reader = getattr(self.session, "_reader", None)
+        if reader is not None:
+            reader.bottom_ratio = self.cfg.chat_ocr_ratio
+            reader.left_ratio = self.cfg.read_left_ratio
+            reader.invalidate()
+        log.info("配置已热加载：read_self=%s allow_self_dry_run=%s", self.cfg.read_self, self.cfg.allow_self_dry_run)
+
+    def _groups_file_mtime(self) -> float:
+        try:
+            from pathlib import Path
+
+            return Path(self.cfg.groups_file).stat().st_mtime
+        except OSError:
+            return 0.0
+
+    def _reload_groups_if_changed(self) -> None:
+        mtime = self._groups_file_mtime()
+        if mtime and mtime != self._groups_mtime:
+            self._groups_mtime = mtime
+            self.registry = Registry.load(self.cfg.groups_file)
+            names = ", ".join(g.name for g in self.registry.enabled) or "无"
+            log.info("群白名单已热加载：%s", names)
+
+    # ------------------------------------------------------------------ 单条
+    def _should_answer(self, text: str) -> bool:
+        if not text or len(text) < 2:
+            return False
+        if any(p in text for p in IGNORE_PATTERNS):
+            return False
+        mode = getattr(self.cfg, "trigger_mode", "at")
+        if mode == "at+keyword":
+            kws = getattr(self.cfg, "trigger_keywords", [])
+            return any(k and k in text for k in kws)
+        return True
+
+    def _rate_limit(self, group: str) -> bool:
+        wait = self.bucket.wait_seconds()
+        if wait > 0:
+            log.info("单号限速，需等待 %.1fs，本条暂不处理", wait)
+            return False
+        last = self.last_group_at.get(group, 0.0)
+        gap = self.cfg.per_group_seconds - (time.time() - last)
+        if gap > 0:
+            log.info("单群间隔不足（%.1fs），本条暂不处理", gap)
+            return False
+        self.bucket.take()
+        self.last_group_at[group] = time.time()
+        return True
+
+    def handle(
+        self,
+        question: str,
+        group: str,
+        line: ChatLine | None = None,
+        trace_id: str = "",
+        reply_style: str = "quote",
+    ) -> dict:
+        trace_id = trace_id or hashlib.sha1(f"{time.time()}:{question}".encode()).hexdigest()[:8]
+        self.stats.at_events += 1
+
+        if not self._should_answer(question):
+            self.stats.skipped += 1
+            return {"ok": False, "skipped": "trigger", "traceId": trace_id}
+        if not self._rate_limit(group):
+            self.stats.skipped += 1
+            return {"ok": False, "skipped": "rate", "traceId": trace_id}
+
+        if self.events:
+            self.events.event("INFO", "触发", f"[{group}] {question[:60]}", trace_id)
+
+        try:
+            answer = self.brain.ask(question, conv_key(group), group=group, account=self.cfg.account_name)
+        except ApiError as exc:
+            self.stats.errors += 1
+            log.error("Brain 调用失败：%s", exc)
+            if self.events:
+                self.events.event("ERROR", "AI", f"Brain 失败：{exc}", trace_id)
+            return {"ok": False, "error": str(exc), "traceId": trace_id}
+
+        decision = answer.get("decision", "abstain")
+        if decision != "answer":
+            self.stats.handoff += 1
+            log.info("决策=%s，不发送：%s", decision, answer.get("text"))
+            if self.events:
+                self.events.event(
+                    "WARN", "AI", f"[{group}] {decision}: {answer.get('reason') or answer.get('issues')}", trace_id
+                )
+            return {"ok": True, "decision": decision, "answer": answer, "traceId": trace_id}
+
+        try:
+            sent = self.session.send_answer(answer, group, quote_line=line, style=reply_style)
+        except (SafetyAbort, LinkError, ClipboardError) as exc:
+            self.stats.aborts += 1
+            self.consecutive_aborts += 1
+            log.error("发送中止：%s", exc)
+            if self.events:
+                self.events.event("ERROR", "执行", f"发送中止：{exc}", trace_id)
+            if self.consecutive_aborts >= 3:
+                raise SafetyAbort("连续 3 次发送中止，自动停止以防事故") from exc
+            return {"ok": False, "error": str(exc), "traceId": trace_id}
+
+        self.consecutive_aborts = 0
+        self.stats.answered += 1
+        if self.events:
+            self.events.reply_sent(group, question, answer, trace_id)
+        return {"ok": True, "decision": "answer", "answer": answer, "sent": sent, "traceId": trace_id}
+
+    def handle_quick(self, qr: QuickReply, spec: GroupSpec, line: ChatLine) -> dict:
+        """固定快捷回复：不调 Brain，直接走与 AI 回复相同的安全发送链路。"""
+        trace_id = hashlib.sha1(f"quick:{time.time()}:{qr.match}".encode()).hexdigest()[:8]
+        self.stats.at_events += 1
+        self.stats.quick_hits += 1
+        if not self._rate_limit(spec.name):
+            self.stats.skipped += 1
+            return {"ok": False, "skipped": "rate", "traceId": trace_id}
+
+        text = qr.reply.strip()
+        if spec.ai_tag and AI_TAG not in text:
+            text = f"{text}{AI_TAG}"
+        answer = {
+            "decision": "answer",
+            "text": text,
+            "intent": "quick",
+            "tier": "Q",
+            "citations": [],
+            "issues": [],
+        }
+        if self.events:
+            self.events.event("INFO", "快捷", f"[{spec.name}] 命中「{qr.match}」→ 固定回复", trace_id)
+        try:
+            sent = self.session.send_answer(answer, spec.name, quote_line=line, style=spec.reply_style)
+        except (SafetyAbort, LinkError, ClipboardError) as exc:
+            self.stats.aborts += 1
+            self.consecutive_aborts += 1
+            log.error("快捷回复发送中止：%s", exc)
+            if self.events:
+                self.events.event("ERROR", "执行", f"快捷回复中止：{exc}", trace_id)
+            if self.consecutive_aborts >= 3:
+                raise SafetyAbort("连续 3 次发送中止，自动停止以防事故") from exc
+            return {"ok": False, "error": str(exc), "traceId": trace_id}
+
+        self.consecutive_aborts = 0
+        self.stats.answered += 1
+        if self.events:
+            self.events.reply_sent(spec.name, line.text, answer, trace_id)
+        return {"ok": True, "decision": "answer", "quick": True, "answer": answer, "sent": sent, "traceId": trace_id}
+
+    # ------------------------------------------------------------------ 循环
+    def run_once(self) -> bool:
+        """返回 True 表示本轮处理了一条消息。
+
+        顺序很重要：**先确认群在白名单，再读消息**。
+        不在白名单的群，连 OCR 正文都不做，避免任何误判。
+        """
+        self.stats.polls += 1
+        if self.stats.polls % 20 == 1:
+            self._reload_groups_if_changed()
+            self._reload_config_if_changed()
+            self._reload_layout_if_changed()
+        if self.events and self.stats.polls % 100 == 1:
+            link = getattr(self.session, "link", None)
+            self.events.heartbeat(
+                device=bool(getattr(link, "physical", False)),
+                dryRun=bool(getattr(self.cfg, "dry_run", True)),
+            )
+        self.session.activate()
+        frame = self.session.frame()
+
+        title = self.session.title_text(frame)
+        spec = self.registry.resolve_group(title)
+        if spec is None:
+            self.stats.skipped += 1
+            if self.stats.polls % 60 == 1:
+                log.info("当前群「%s」不在白名单，跳过", title or "?")
+            return False
+
+        lines = self.session.read_lines(frame)
+        target: ChatLine | None = None
+        allow_self = bool(getattr(self.cfg, "dry_run", False) and getattr(self.cfg, "allow_self_dry_run", False))
+        # 真实发送模式启动时忽略历史消息，避免回复停机期间的旧消息；
+        # dry-run 不做这个保护，方便直接用当前最新消息做链路测试（不发出去）。
+        if not getattr(self.cfg, "dry_run", True) and not self._self_seeded:
+            for line in lines:
+                self.seen.add(line.signature)
+            self._self_seeded = True
+            log.info("启动保护：已忽略 %d 条历史消息，只处理启动后的新消息", len(lines))
+            return False
+        for line in reversed(lines):
+            if (line.is_self and not allow_self) or line.signature in self.seen:
+                continue
+            target = line
+            break
+        if target is None:
+            return False
+
+        self.seen.add(target.signature)
+        if len(self.seen) > 5000:
+            self.seen = set(list(self.seen)[-2000:])
+
+        if spec.require_at and not any(t and t in target.text for t in spec.triggers):
+            log.debug("[%s] 未命中触发词 %s，忽略：%s", spec.name, spec.triggers, target.text[:40])
+            return False
+
+        log.info("[%s] 收到：%s", spec.name, target.text[:80])
+        qr = spec.match_quick_reply(target.text)
+        if qr is not None:
+            self.handle_quick(qr, spec, target)
+            return True
+        self.handle(target.text, spec.name, line=target, reply_style=spec.reply_style)
+        return True
+
+    def run_forever(self, max_idle_polls: int | None = None) -> None:
+        log.info("开始轮询（dry_run=%s, 账号=%s）", self.cfg.dry_run, self.cfg.account_name)
+        idle = 0
+        while True:
+            try:
+                worked = self.run_once()
+                idle = 0 if worked else idle + 1
+                if max_idle_polls and idle >= max_idle_polls:
+                    log.info("达到空转上限，退出")
+                    return
+            except SafetyAbort:
+                raise
+            except CaptureError as exc:
+                self.stats.errors += 1
+                log.warning("截图失败（窗口可能最小化）：%s；2s 后重试", exc)
+                time.sleep(2)
+            except (LinkError, OSError) as exc:
+                self.stats.errors += 1
+                log.error("链路/窗口异常：%s；5s 后重试", exc)
+                time.sleep(5)
+            time.sleep(self.cfg.poll_interval_ms / 1000)
+
+
+def mock_lines(questions: list[str]) -> list[ChatLine]:
+    from .vision import Rect
+
+    out = []
+    for i, q in enumerate(questions):
+        out.append(ChatLine(q, Rect(320, 120 + i * 46, 420, 32), is_self=False, conf=0.98))
+    return out

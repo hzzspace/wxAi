@@ -1,0 +1,112 @@
+"""HTTP 客户端：Brain（问答）+ Orchestrator（日志/事件）。
+
+只用标准库 urllib，避免在客服 PC 上装一堆依赖。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+import urllib.error
+import urllib.request
+
+log = logging.getLogger("wxai.api")
+
+
+class ApiError(RuntimeError):
+    pass
+
+
+def _post(url: str, payload: dict, timeout: float = 10.0) -> dict:
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=data, headers={"Content-Type": "application/json; charset=utf-8"}, method="POST"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", "replace")[:300]
+        raise ApiError(f"HTTP {exc.code}: {body}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise ApiError(f"无法连接 {url}: {exc}") from exc
+
+
+def _get(url: str, timeout: float = 3.0) -> dict:
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        raise ApiError(f"GET {url} 失败: {exc}") from exc
+
+
+class BrainClient:
+    def __init__(self, base_url: str, timeout: float = 12.0):
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+
+    def health(self) -> dict:
+        return _get(f"{self.base_url}/health")
+
+    def ask(
+        self,
+        question: str,
+        conv_id: str,
+        group: str = "",
+        account: str = "",
+        history: list[dict] | None = None,
+    ) -> dict:
+        started = time.perf_counter()
+        data = _post(
+            f"{self.base_url}/answer",
+            {
+                "question": question,
+                "conv_id": conv_id,
+                "group": group,
+                "account": account,
+                "history": history or [],
+            },
+            timeout=self.timeout,
+        )
+        data["_client_ms"] = int((time.perf_counter() - started) * 1000)
+        return data
+
+
+class EventClient:
+    def __init__(self, base_url: str, account: str, timeout: float = 2.0):
+        self.base_url = base_url.rstrip("/")
+        self.account = account
+        self.timeout = timeout
+
+    def heartbeat(self, online: bool = True, **extra) -> None:
+        try:
+            _post(
+                f"{self.base_url}/api/v1/agent/heartbeat",
+                {"account": self.account, "online": online, **extra},
+                timeout=self.timeout,
+            )
+        except ApiError as exc:
+            log.debug("心跳上报失败（不影响主流程）：%s", exc)
+
+    def event(self, level: str, node: str, msg: str, trace_id: str = "", **extra) -> None:
+        try:
+            _post(
+                f"{self.base_url}/api/v1/agent/event",
+                {"level": level, "node": node, "msg": msg, "account": self.account,
+                 "traceId": trace_id, **extra},
+                timeout=self.timeout,
+            )
+        except ApiError as exc:
+            log.debug("事件上报失败（不影响主流程）：%s", exc)
+
+    def reply_sent(self, group: str, question: str, answer: dict, trace_id: str) -> None:
+        self.event(
+            "INFO",
+            "执行",
+            f"[{group}] 已发送 tier={answer.get('tier')} q={question[:30]}",
+            trace_id,
+            group=group,
+            tier=answer.get("tier"),
+            citations=len(answer.get("citations") or []),
+        )

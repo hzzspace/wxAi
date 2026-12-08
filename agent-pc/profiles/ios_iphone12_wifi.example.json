@@ -1,0 +1,87 @@
+{
+  "id": "ios_iphone12_wifi",
+  "platform": "ios",
+  "model": "iPhone 12",
+  "orientation": "portrait",
+
+  "capture": {
+    "type": "rtsp",
+    "url": "rtsp://127.0.0.1:8554/live/iphone",
+    "rtmpIngest": "rtmp://192.168.1.2:1935/live/iphone",
+    "transport": "tcp",
+    "lowLatency": true,
+    "contentRect": { "x": 0, "y": 0, "w": 1080, "h": 1920 },
+    "note": "先读实际分辨率，再用校准页重新采集 contentRect；顶部广播红条/底部 Home 条要裁掉"
+  },
+
+  "control": {
+    "type": "ble_hid",
+    "name": "wxAi-Bridge",
+    "transport": "serial",
+    "serialPort": "COM5",
+    "baud": 115200,
+    "mouse": "relative",
+    "homingCorner": "top-left",
+    "note": "ESP32 插 PC 供电 + CH340 命令；BLE 连 iPhone，避免 BLE/WiFi 抢射频"
+  },
+
+  "stateDetect": {
+    "template": "ios/kb_top.png",
+    "roi": { "x": 0.0, "y": 0.55, "w": 1.0, "h": 0.15 },
+    "threshold": 0.80,
+    "openState": "keyboard_open",
+    "closedState": "keyboard_closed"
+  },
+
+  "states": {
+    "keyboard_closed": {
+      "chat":  { "x": 0.00, "y": 0.08, "w": 1.00, "h": 0.78 },
+      "input": { "x": 0.00, "y": 0.86, "w": 1.00, "h": 0.08 },
+      "send":  { "x": 0.90, "y": 0.86, "w": 0.09, "h": 0.08 },
+      "plus":  { "x": 0.91, "y": 0.86, "w": 0.08, "h": 0.08 },
+      "convList": { "x": 0.00, "y": 0.10, "w": 1.00, "h": 0.80 }
+    },
+    "keyboard_open": {
+      "chat":  { "x": 0.00, "y": 0.08, "w": 1.00, "h": 0.44 },
+      "input": { "x": 0.00, "y": 0.52, "w": 1.00, "h": 0.08 },
+      "send":  { "x": 0.90, "y": 0.52, "w": 0.09, "h": 0.08 },
+      "plus":  { "x": 0.91, "y": 0.52, "w": 0.08, "h": 0.08 },
+      "keyboard": { "x": 0.00, "y": 0.60, "w": 1.00, "h": 0.40 },
+      "convList": { "x": 0.00, "y": 0.10, "w": 1.00, "h": 0.42 }
+    }
+  },
+
+  "templates": {
+    "kbTop": "ios/kb_top.png",
+    "sendBtn": "ios/send_btn.png",
+    "plusBtn": "ios/plus_btn.png"
+  },
+
+  "textInput": {
+    "method": "ble_pinyin",
+    "fallback": "keyboard_extension",
+    "note": "先用拼音跑通；有 Xcode 后切到 wxAi 键盘扩展"
+  },
+
+  "send": {
+    "method": "enter_key",
+    "fallback": "tap_send_btn",
+    "verify": "input_empty_and_bubble"
+  },
+
+  "timing": {
+    "tapDelayMs": 120,
+    "afterFocusMs": 350,
+    "afterPasteMs": 400,
+    "afterSendMs": 700,
+    "pollIntervalMs": 500,
+    "stateDetectEveryMs": 1000,
+    "reconnectMs": 3000
+  },
+
+  "calibration": {
+    "referenceWidth": 1080,
+    "referenceHeight": 1920,
+    "lastCalibratedAt": ""
+  }
+}

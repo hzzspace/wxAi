@@ -1,0 +1,50 @@
+menu "wxAi Bridge"
+
+    config WXAI_WIFI_SSID
+        string "WiFi SSID"
+        default ""
+        help
+            客服 PC 所在的办公 WiFi。建议单独 VLAN / 隐藏 SSID，
+            与访客网隔离；不要与微信登录设备共用不可信网络。
+
+    config WXAI_WIFI_PASSWORD
+        string "WiFi password"
+        default ""
+        help
+            留空表示开放网络（仅实验室）。生产必须设置。
+
+    config WXAI_TCP_PORT
+        int "TCP listen port"
+        default 3232
+        range 1024 65535
+
+    config WXAI_DISCOVERY_PORT
+        int "UDP discovery port"
+        default 3233
+        range 1024 65535
+        help
+            PC 端 agent-pc 通过 UDP 广播 WXAI_DISCOVER 查找设备，
+            设备在此端口回复 IP/端口/序列号。换路由器后无需改配置。
+
+    config WXAI_TOKEN
+        string "Shared token"
+        default "change-me-per-device"
+        help
+            每台设备一个随机串，写入 NVS 后与 agent-pc 的 esp32_token 一致。
+            留空 = 关闭鉴权，仅限完全隔离的实验网。
+
+    config WXAI_IDLE_RELEASE_MS
+        int "Idle release keys (ms)"
+        default 2000
+        range 200 60000
+        help
+            超过该时长没有收到 PC 命令且仍有按键按下，就强制释放，
+            防止断链后 Ctrl/Shift 卡住导致误操作。
+
+    config WXAI_PERSONA
+        string "Default persona"
+        default "standard"
+        help
+            safe / standard / fast。safe 按键更慢、抖动更大。
+
+endmenu

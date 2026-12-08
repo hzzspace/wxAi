@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "strict": true,
+  "account": {
+    "nickname": "你的微信昵称"
+  },
+  "groups": [
+    {
+      "id": "g_example",
+      "name": "示例客户群",
+      "enabled": true,
+      "aliases": ["示例客户群2"],
+      "memberCount": null,
+      "avatarHash": "",
+      "replyStyle": "quote",
+      "triggers": ["@你的微信昵称"],
+      "requireAt": true,
+      "note": "默认拒绝：只有写在这里且 enabled=true 的群才会被监听和回复"
+    }
+  ]
+}
