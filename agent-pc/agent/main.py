@@ -52,7 +52,8 @@ def build_real(cfg: AgentConfig):
 
     link = Esp32Link(cfg)
     if not cfg.dry_run and not link.connect():
-        raise SafetyAbort("ESP32 连接失败；拒绝进入可发送状态")
+        # 文本回复走 iPhone 键盘扩展，不再依赖 ESP32 回车；ESP32 仅用于点按类操作。
+        log.warning("ESP32 不可达：文本回复仍可经键盘扩展发送；点按类操作需 ESP32 在线")
 
     registry = Registry.load(cfg.groups_file)
     if not registry.enabled:
