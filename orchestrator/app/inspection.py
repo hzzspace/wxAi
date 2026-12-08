@@ -135,32 +135,46 @@ def load_flags() -> dict[str, dict[str, Any]]:
 
 
 def save_config(timing: dict[str, int], flags: dict[str, dict[str, Any]]) -> None:
+    path = ROOT / "runtime" / "inspect_config.json"
+    raw = _load_json(path, {})
+    existing = raw.get("flags") or {}
+
     merged_timing = dict(DEFAULT_TIMING)
     for k, v in (timing or {}).items():
         if k in merged_timing:
             merged_timing[k] = max(0, int(v))
-    merged_flags = {k: dict(v) for k, v in DEFAULT_FLAGS.items()}
-    for k, v in (flags or {}).items():
-        if k in merged_flags and isinstance(v, dict):
-            merged_flags[k]["enabled"] = bool(v.get("enabled", merged_flags[k]["enabled"]))
-    _save_json(ROOT / "runtime" / "inspect_config.json", {"timing": merged_timing, "flags": merged_flags})
+
+    merged_flags: dict[str, dict[str, Any]] = {}
+    for k, meta in DEFAULT_FLAGS.items():
+        usage = int((existing.get(k) or {}).get("usage", 0))
+        enabled = bool(meta["enabled"])
+        if k in (flags or {}) and isinstance(flags[k], dict):
+            enabled = bool(flags[k].get("enabled", enabled))
+        merged_flags[k] = {"enabled": enabled, "usage": usage}
+
+    _save_json(path, {"timing": merged_timing, "flags": merged_flags})
 
 
 def bump_usage(name: str) -> None:
-    raw = _load_json(ROOT / "runtime" / "inspect_config.json", {})
+    if name not in DEFAULT_FLAGS:
+        return
+    path = ROOT / "runtime" / "inspect_config.json"
+    raw = _load_json(path, {})
     flags = raw.get("flags") or {}
-    item = flags.get(name)
-    if isinstance(item, dict):
-        item["usage"] = int(item.get("usage", 0)) + 1
-        raw["flags"] = flags
-        _save_json(ROOT / "runtime" / "inspect_config.json", raw)
+    for k, meta in DEFAULT_FLAGS.items():
+        flags.setdefault(k, {"enabled": bool(meta["enabled"]), "usage": 0})
+    flags[name]["usage"] = int(flags[name].get("usage", 0)) + 1
+    raw["flags"] = flags
+    raw.setdefault("timing", dict(DEFAULT_TIMING))
+    _save_json(path, raw)
 
 
 def feature_flags() -> list[dict[str, Any]]:
     saved = load_flags()
+    raw_flags = _load_json(ROOT / "runtime" / "inspect_config.json", {}).get("flags", {})
     out = []
     for name, meta in DEFAULT_FLAGS.items():
-        usage = int(_load_json(ROOT / "runtime" / "inspect_config.json", {}).get("flags", {}).get(name, {}).get("usage", 0))
+        usage = int((raw_flags.get(name) or {}).get("usage", 0))
         out.append(
             {
                 "name": name,
