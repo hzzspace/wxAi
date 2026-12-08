@@ -228,8 +228,8 @@ class IosSession:
         """
         search_anchor = self._anchor("mentionSearch")
         first_anchor = self._anchor("mentionFirst")
-        if not search_anchor or not first_anchor:
-            log.warning("未校准反@锚点 mentionSearch / mentionFirst，跳过真实 @")
+        if not search_anchor or not first_anchor or not self._anchor("chatInput"):
+            log.warning("未校准反@锚点 chatInput / mentionSearch / mentionFirst，跳过真实 @")
             return None
         if self._insert("@") <= 0:
             return None
@@ -487,7 +487,10 @@ class IosSession:
                 sent = 1
             else:
                 if self._typed_partial:
-                    log.warning("反@/引用未完成，清理输入框后改发纯文本")
+                    log.warning("反@/引用未完成，先点回输入框再清理，避免残留在搜索框里")
+                    # 失败时焦点可能停在 @ 面板的搜索框；先点回主输入框，再删残留
+                    self._tap_anchor("chatInput")
+                    time.sleep(0.3)
                     self._kb_clear(48)
                     time.sleep(0.3)
                 else:

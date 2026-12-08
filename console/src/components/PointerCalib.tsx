@@ -172,12 +172,12 @@ export default function PointerCalib({ device, frameSrc }: { device: string; fra
             <Button type="primary" icon={<SaveOutlined />} onClick={record} disabled={busy || (!px && !py)}>记录锚点</Button>
           </Space>
           <div className="text-sub" style={{ marginTop: 8 }}>
-            真实 @ 需要 <b>mentionSearch</b>（面板搜索框）和 <b>mentionFirst</b>（第一个结果）；
-            引用还需要 <b>chatInput</b> 且锚点上下分布（上、下各至少一个）。
+            真实 @ 需要 <b>chatInput</b>（主输入框）、<b>mentionSearch</b>（面板搜索框）、<b>mentionFirst</b>（第一个结果）；
+            引用还需要锚点上下分布（上、下各至少一个）。
           </div>
           <Space style={{ marginTop: 8 }} wrap>
-            <Tag color={has('mentionSearch') && has('mentionFirst') ? 'green' : 'orange'}>
-              {has('mentionSearch') && has('mentionFirst') ? '反@ 锚点就绪' : '反@ 缺 mentionSearch/First'}
+            <Tag color={has('mentionSearch') && has('mentionFirst') && has('chatInput') ? 'green' : 'orange'}>
+              {has('mentionSearch') && has('mentionFirst') && has('chatInput') ? '反@ 锚点就绪' : '反@ 缺 chatInput/Search/First'}
             </Tag>
             <Tag color={quoteReady ? 'green' : 'orange'}>{quoteReady ? '引用 映射就绪' : '引用 映射不足'}</Tag>
           </Space>
