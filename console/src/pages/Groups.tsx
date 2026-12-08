@@ -199,6 +199,27 @@ export default function Groups() {
     },
     { title: '限速', dataIndex: 'rate', width: 90 },
     {
+      title: '回复方式',
+      dataIndex: 'replyStyle',
+      width: 130,
+      render: (v: string, r: Group) => {
+        const val = v || 'quote';
+        return (
+          <Select
+            size="small"
+            value={val}
+            style={{ width: 110 }}
+            onChange={(next) => patch(r.id, { replyStyle: next } as any)}
+            options={[
+              { value: 'at', label: '反@提问人' },
+              { value: 'quote', label: '引用+反@' },
+              { value: 'plain', label: '纯文本' },
+            ]}
+          />
+        );
+      },
+    },
+    {
       title: 'AI 标识',
       dataIndex: 'aiTag',
       width: 100,

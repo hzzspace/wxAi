@@ -68,6 +68,7 @@ def _group_from_raw(g: dict, account: str, index: int) -> dict:
         "convKey": str(g.get("convKey") or g.get("id") or index),
         "aiTag": bool(g.get("aiTag", True)),
         "quickReplies": list(g.get("quickReplies") or []),
+        "replyStyle": str(g.get("replyStyle") or "quote"),
     }
 
 
@@ -110,6 +111,7 @@ def _save_groups() -> None:
                 "aiTag": bool(g.get("aiTag", True)),
                 "quickReplies": list(g.get("quickReplies") or []),
                 "convKey": g.get("convKey"),
+                "replyStyle": str(g.get("replyStyle") or "quote"),
             }
         )
         item.setdefault("aliases", [])
@@ -317,6 +319,7 @@ class GroupPatch(BaseModel):
     aiTag: bool | None = None
     policy: str | None = None
     quickReplies: list[dict] | None = None
+    replyStyle: str | None = None
 
 
 class GroupCreate(BaseModel):
