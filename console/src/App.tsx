@@ -7,6 +7,7 @@ import Workflow from './pages/Workflow';
 import Calibration from './pages/Calibration';
 import Devices from './pages/Devices';
 import IosBridge from './pages/IosBridge';
+import Inspect from './pages/Inspect';
 import Risk from './pages/Risk';
 import Settings from './pages/Settings';
 
@@ -22,6 +23,7 @@ export default function App() {
         <Route path="/calibration" element={<Calibration />} />
         <Route path="/devices" element={<Devices />} />
         <Route path="/ios" element={<IosBridge />} />
+        <Route path="/inspect" element={<Inspect />} />
         <Route path="/risk" element={<Risk />} />
         <Route path="/settings" element={<Settings />} />
         <Route path="*" element={<Navigate to="/dashboard" replace />} />

@@ -110,3 +110,22 @@ class EventClient:
             tier=answer.get("tier"),
             citations=len(answer.get("citations") or []),
         )
+
+    def enqueue(self, group: str, group_id: str, sender: str, text: str, matched: str = "") -> dict | None:
+        """命中触发词时，把这条消息放进巡检队列（有序、可标记完成）。"""
+        try:
+            data = _post(
+                f"{self.base_url}/api/v1/inspect/enqueue",
+                {
+                    "groupId": group_id or group,
+                    "groupTitle": group,
+                    "sender": sender,
+                    "text": text,
+                    "matched": matched,
+                },
+                timeout=self.timeout,
+            )
+            return data.get("data")
+        except ApiError as exc:
+            log.debug("入队失败（不影响主流程）：%s", exc)
+            return None

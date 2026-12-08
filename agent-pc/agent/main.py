@@ -262,6 +262,56 @@ def cmd_run(cfg: AgentConfig, once: bool) -> int:
     return 0
 
 
+def cmd_inspect(cfg: AgentConfig) -> int:
+    """巡检队列执行器：从 orchestrator 取队列，按配置逐步处理。默认 dry-run。"""
+    from .inspector import DryRunController, Inspector, LinkController, QueueClient
+
+    queue = QueueClient(cfg.orchestrator_url)
+    brain = BrainClient(cfg.brain_url, cfg.brain_timeout)
+
+    def reply_fn(item: dict) -> str:
+        text = (item.get("text") or "").strip()
+        if not text:
+            return ""
+        try:
+            answer = brain.ask(text, "inspect", group=item.get("groupTitle", ""),
+                               account=cfg.account_name)
+        except ApiError as exc:
+            log.warning("Brain 调用失败：%s", exc)
+            return ""
+        if answer.get("decision") != "answer":
+            return ""
+        return str(answer.get("text") or "")
+
+    if cfg.dry_run:
+        controller = DryRunController()
+        log.info("巡检：dry-run（不触碰 ESP32；只推进队列与日志）")
+    else:
+        pipeline, link = build_real(cfg)
+        session = pipeline.session
+        screen = (1170, 2532)
+        try:
+            frame = session.frame()
+            screen = (frame.width, frame.height)
+        except Exception:  # noqa: BLE001
+            pass
+        import json as _json
+        import urllib.request as _rq
+        try:
+            with _rq.urlopen(f"{cfg.orchestrator_url.rstrip('/')}/api/v1/ios/features", timeout=3) as resp:
+                features = _json.loads(resp.read().decode("utf-8")).get("data") or {}
+        except Exception:  # noqa: BLE001
+            features = {}
+        controller = LinkController(session, link, features, screen)
+
+    inspector = Inspector(queue=queue, controller=controller, reply_fn=reply_fn)
+    try:
+        inspector.run_forever()
+    except KeyboardInterrupt:
+        log.info("巡检中断")
+    return 0
+
+
 def cmd_discover(cfg: AgentConfig) -> int:
     from .discover import discover
 
@@ -310,6 +360,7 @@ def main(argv: list[str] | None = None) -> int:
     pr.add_argument("--live", action="store_true", help="真正发送（默认 dry-run）")
     pr.add_argument("--once", action="store_true", help="只轮询一次")
     pr.add_argument("--device", choices=["pc", "ios_app"], default=None, help="设备适配器")
+    sub.add_parser("inspect", help="巡检队列执行器（默认 dry-run）")
     sub.add_parser("discover", help="UDP 广播发现 ESP32")
     ph = sub.add_parser("hwtest", help="硬件闭环自检：绝对鼠标 + 点击 + HID 键盘（会真实操作）")
     ph.add_argument("--host", default=None, help="ESP32 IP；默认读配置/自动发现")
@@ -343,6 +394,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_mock(cfg, args.brain, qs)
     if args.cmd == "run":
         return cmd_run(cfg, args.once)
+    if args.cmd == "inspect":
+        return cmd_inspect(cfg)
     if args.cmd == "discover":
         return cmd_discover(cfg)
     if args.cmd == "hwtest":

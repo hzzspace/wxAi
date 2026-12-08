@@ -191,6 +191,7 @@ class Pipeline:
         line: ChatLine | None = None,
         trace_id: str = "",
         reply_style: str = "quote",
+        group_id: str = "",
     ) -> dict:
         trace_id = trace_id or hashlib.sha1(f"{time.time()}:{question}".encode()).hexdigest()[:8]
         self.stats.at_events += 1
@@ -198,6 +199,11 @@ class Pipeline:
         if not self._should_answer(question):
             self.stats.skipped += 1
             return {"ok": False, "skipped": "trigger", "traceId": trace_id}
+        if self.events:
+            matched = next(
+                (t for t in (getattr(self.cfg, "trigger_keywords", []) or []) if t and t in question), ""
+            )
+            self.events.enqueue(group, group_id or group, "", question, matched)
         if not self._rate_limit(group):
             self.stats.skipped += 1
             return {"ok": False, "skipped": "rate", "traceId": trace_id}
@@ -247,6 +253,8 @@ class Pipeline:
         trace_id = hashlib.sha1(f"quick:{time.time()}:{qr.match}".encode()).hexdigest()[:8]
         self.stats.at_events += 1
         self.stats.quick_hits += 1
+        if self.events:
+            self.events.enqueue(spec.name, spec.id, "", line.text, qr.match)
         if not self._rate_limit(spec.name):
             self.stats.skipped += 1
             return {"ok": False, "skipped": "rate", "traceId": trace_id}
@@ -344,7 +352,7 @@ class Pipeline:
         if qr is not None:
             self.handle_quick(qr, spec, target)
             return True
-        self.handle(target.text, spec.name, line=target, reply_style=spec.reply_style)
+        self.handle(target.text, spec.name, line=target, reply_style=spec.reply_style, group_id=spec.id)
         return True
 
     def run_forever(self, max_idle_polls: int | None = None) -> None:

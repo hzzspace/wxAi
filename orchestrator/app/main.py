@@ -26,6 +26,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from pydantic import BaseModel
 
+from . import inspection as insp
+
 # ----------------------------------------------------------------------------
 # 内存数据
 # ----------------------------------------------------------------------------
@@ -691,7 +693,6 @@ class ControlStart(BaseModel):
 
 @app.get("/api/v1/control/status")
 async def control_status(request: Request):
-    _is_local(request)
     acc = ACCOUNTS[0]
     age = _seen_age(acc.get("lastSeen"))
     meta = IOS_LATEST.get("meta") or {}
@@ -775,7 +776,6 @@ async def ios_profile_get():
 
 @app.put("/api/v1/ios/profile")
 async def ios_profile_put(request: Request):
-    _is_local(request)
     data = await request.json()
     for key in ("title", "chat", "input"):
         rect = data.get(key) or {}
@@ -788,6 +788,147 @@ async def ios_profile_put(request: Request):
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
     tmp.replace(IOS_PROFILE)
     return {"code": 0, "data": data}
+
+
+# ----------------------------------------------------------------------------
+# iPhone 特征坐标（校准用，LAN 可访问，App 直接用）
+# ----------------------------------------------------------------------------
+
+def _write_profile(data: dict) -> dict:
+    IOS_PROFILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = IOS_PROFILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
+    tmp.replace(IOS_PROFILE)
+    return data
+
+
+@app.get("/api/v1/ios/features")
+async def ios_features_get():
+    return {"code": 0, "data": insp.load_features()}
+
+
+@app.put("/api/v1/ios/features")
+async def ios_features_put(request: Request):
+    data = await request.json()
+    return {"code": 0, "data": insp.save_features(data)}
+
+
+@app.post("/api/v1/ios/autofit")
+async def ios_autofit():
+    """基于当前 iPhone 帧给出 ROI/特征坐标初值（ESP32 辅助适配）。"""
+    result = insp.autofit_from_frame(IOS_LATEST.get("jpeg"))
+    if result.get("profile"):
+        _write_profile(result["profile"])
+    insp.save_features(result["features"])
+    make_log("INFO", "校准", "自动适配完成，已写入 ROI 与特征坐标初值")
+    return {"code": 0, "data": result}
+
+
+# ----------------------------------------------------------------------------
+# 巡检队列（白名单里所有群都是巡检目标）
+# ----------------------------------------------------------------------------
+
+class EnqueueBody(BaseModel):
+    groupId: str = ""
+    groupTitle: str = ""
+    sender: str = ""
+    text: str = ""
+    matched: str = ""
+    priority: int = 0
+
+
+@app.post("/api/v1/inspect/enqueue")
+async def inspect_enqueue(body: EnqueueBody):
+    item = insp.enqueue(
+        group_id=body.groupId or body.groupTitle,
+        group_title=body.groupTitle,
+        sender=body.sender,
+        text=body.text,
+        matched=body.matched,
+        priority=body.priority,
+    )
+    await hub.broadcast("inspect", {"event": "enqueue", "item": item})
+    return {"code": 0, "data": item}
+
+
+@app.get("/api/v1/inspect/queue")
+async def inspect_queue(limit: int = 200):
+    items = insp.queue_list()
+    return {"code": 0, "data": items[-limit:], "summary": insp.queue_summary()}
+
+
+class StatusBody(BaseModel):
+    status: str
+    error: str = ""
+    reply: str = ""
+
+
+@app.post("/api/v1/inspect/queue/{qid}/status")
+async def inspect_set_status(qid: str, body: StatusBody):
+    try:
+        item = insp.set_status(qid, body.status, error=body.error, reply=body.reply)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not item:
+        raise HTTPException(404, "queue item not found")
+    await hub.broadcast("inspect", {"event": "status", "item": item})
+    return {"code": 0, "data": item}
+
+
+class StepBody(BaseModel):
+    name: str
+    note: str = ""
+    waitMs: int = 0
+
+
+@app.post("/api/v1/inspect/queue/{qid}/step")
+async def inspect_step(qid: str, body: StepBody):
+    item = insp.add_step(qid, body.name, body.note, body.waitMs)
+    if not item:
+        raise HTTPException(404, "queue item not found")
+    await hub.broadcast("inspect", {"event": "step", "item": item})
+    return {"code": 0, "data": item}
+
+
+@app.delete("/api/v1/inspect/queue")
+async def inspect_clear():
+    removed = insp.clear_finished()
+    return {"code": 0, "data": {"removed": removed}}
+
+
+@app.get("/api/v1/inspect/summary")
+async def inspect_summary():
+    return {"code": 0, "data": insp.queue_summary()}
+
+
+@app.get("/api/v1/inspect/config")
+async def inspect_config_get():
+    return {"code": 0, "data": {"timing": insp.load_timing(), "flags": insp.feature_flags()}}
+
+
+class ConfigBody(BaseModel):
+    timing: dict[str, int] = {}
+    flags: dict[str, dict] = {}
+
+
+@app.put("/api/v1/inspect/config")
+async def inspect_config_put(body: ConfigBody):
+    insp.save_config(body.timing, body.flags)
+    return {"code": 0, "data": {"timing": insp.load_timing(), "flags": insp.feature_flags()}}
+
+
+class FlagToggle(BaseModel):
+    enabled: bool
+
+
+@app.post("/api/v1/inspect/flags/{name}/toggle")
+async def inspect_flag_toggle(name: str, body: FlagToggle):
+    flags = insp.load_flags()
+    if name not in flags:
+        raise HTTPException(404, "flag not found")
+    flags[name] = {**flags[name], "enabled": body.enabled}
+    insp.save_config(insp.load_timing(), flags)
+    return {"code": 0, "data": insp.feature_flags()}
 
 
 @app.websocket("/ws")

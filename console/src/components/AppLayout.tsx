@@ -18,6 +18,7 @@ import {
   MenuFoldOutlined,
   MenuUnfoldOutlined,
   ThunderboltFilled,
+  ThunderboltOutlined,
 } from '@ant-design/icons';
 import { useUI } from '../store';
 
@@ -33,6 +34,7 @@ const items = [
   { key: '/calibration', icon: <AimOutlined />, label: '校准中心' },
   { key: '/devices', icon: <ApiOutlined />, label: '设备管理' },
   { key: '/ios', icon: <MobileOutlined />, label: 'iPhone 桥接' },
+  { key: '/inspect', icon: <ThunderboltOutlined />, label: '巡检队列' },
   { key: '/risk', icon: <SafetyCertificateOutlined />, label: '风控看板' },
   { key: '/settings', icon: <SettingOutlined />, label: '系统设置' },
 ];

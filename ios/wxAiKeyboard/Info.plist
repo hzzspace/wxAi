@@ -17,9 +17,9 @@
     <key>CFBundlePackageType</key>
     <string>XPC!</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.2.0</string>
+    <string>0.3.0</string>
     <key>CFBundleVersion</key>
-    <string>2</string>
+    <string>3</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>连接局域网内的 wxAi PC 服务，接收回复文本。</string>
     <key>NSAppTransportSecurity</key>
