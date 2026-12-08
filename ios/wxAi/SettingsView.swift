@@ -9,8 +9,8 @@ struct SettingsView: View {
     @AppStorage("token", store: SharedConfig.defaults) private var token = SharedConfig.defaultToken
     @AppStorage("deviceName", store: SharedConfig.defaults) private var deviceName = "iphone12"
 
-    @AppStorage("fps", store: SharedConfig.defaults) private var fps = 5
-    @AppStorage("maxWidth", store: SharedConfig.defaults) private var maxWidth = 720
+    @AppStorage("fps", store: SharedConfig.defaults) private var fps = 12
+    @AppStorage("maxWidth", store: SharedConfig.defaults) private var maxWidth = 640
     @AppStorage("jpegQuality", store: SharedConfig.defaults) private var jpegQuality = 0.6
 
     @AppStorage("cropX", store: SharedConfig.defaults) private var cropX = 0.0
@@ -51,8 +51,24 @@ struct SettingsView: View {
 
     private var captureCard: some View {
         Card("采集") {
-            Stepper("帧率：\(fps) fps", value: $fps, in: 1...15)
+            HStack {
+                Text("画面帧率").font(.system(size: 13))
+                Picker("画面帧率", selection: Binding(
+                    get: { fps >= 10 ? 2 : fps >= 5 ? 1 : 0 },
+                    set: { fps = [3, 6, 12][$0] }
+                )) {
+                    Text("低").tag(0)
+                    Text("中").tag(1)
+                    Text("高").tag(2)
+                }
+                .pickerStyle(.segmented)
+            }
+            Text("高 = 12fps（默认，最跟手）· 中 = 6fps · 低 = 3fps")
+                .font(.system(size: 11))
+                .foregroundColor(.secondary)
             Picker("最大宽度", selection: $maxWidth) {
+                Text("540").tag(540)
+                Text("640").tag(640)
                 Text("720").tag(720)
                 Text("1080").tag(1080)
             }

@@ -235,9 +235,7 @@ class Pipeline:
         self.stats.quick_hits += 1
         if self.events:
             self.events.enqueue(spec.name, spec.id, "", line.text, qr.match)
-        if not self._rate_limit(spec.name):
-            self.stats.skipped += 1
-            return {"ok": False, "skipped": "rate", "traceId": trace_id}
+        # 固定快捷回复是确定性的，不受单群间隔限制（否则连续两条会被跳过）
 
         text = qr.reply.strip()
         if spec.ai_tag and AI_TAG not in text:

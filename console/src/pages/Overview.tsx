@@ -178,11 +178,8 @@ export default function Overview() {
               ))}
             </Space>
             <div style={{ marginTop: 10 }}>
-              <Button size="small" type="link" onClick={() => nav('/logs/board')}>
-                日志看板 →
-              </Button>
               <Button size="small" type="link" onClick={() => nav('/logs')}>
-                实时日志 →
+                查看日志 →
               </Button>
             </div>
           </Card>

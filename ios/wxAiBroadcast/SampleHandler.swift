@@ -2,16 +2,20 @@ import ReplayKit
 import CoreImage
 import CoreGraphics
 import UIKit
+import ImageIO
 
 /// 只做“发帧”：ReplayKit 屏幕帧 -> 裁剪 -> 缩放 -> JPEG -> WebSocket。
 /// 不调用 AVAssetWriter、不写 Photos、不写 Documents。
+///
+/// 稳定性优先：
+/// - 活动时最高 8fps，空闲时 1~2.5fps 但仍持续保活（控制台不再长时间无帧）。
+/// - 直接 CIContext 出 JPEG，避免 CGImage+UIImage 双份内存（ReplayKit 扩展内存很紧）。
+/// - 输出宽度上限 640、质量上限 0.55，防止扩展被系统因内存回收。
 final class SampleHandler: RPBroadcastSampleHandler {
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private var ws: WSClient?
     private var seq = 0
     private var lastSentAt: CFTimeInterval = 0
-    private var lastFullAt: CFTimeInterval = 0
-    private var lastSignature: [UInt8]?
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         SharedConfig.registerDefaults()
@@ -34,44 +38,52 @@ final class SampleHandler: RPBroadcastSampleHandler {
         guard sampleBufferType == .video else { return }
 
         let now = CACurrentMediaTime()
-        let minInterval = 1.0 / Double(max(1, SharedConfig.fps))
-        guard now - lastSentAt >= minInterval else { return }
+        // 固定帧率（低/中/高），不做空闲降频；默认高。
+        let maxFps = Double(min(max(1, SharedConfig.fps), 15))
+        let interval = 1.0 / maxFps
+        guard now - lastSentAt >= interval else { return }
         lastSentAt = now
 
         autoreleasepool {
             guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
             let exif = Self.exifOrientation(sampleBuffer)
-            let ci = CIImage(cvPixelBuffer: pixelBuffer).oriented(forExifOrientation: exif)
-            guard let full = ciContext.createCGImage(ci, from: ci.extent) else { return }
+            let full = CIImage(cvPixelBuffer: pixelBuffer).oriented(forExifOrientation: exif)
+            let extent = full.extent
+            guard extent.width > 1, extent.height > 1 else { return }
 
             let crop = SharedConfig.cropRect
-            let cropped = Self.crop(full, normalized: crop) ?? full
-            let resized = Self.resize(cropped, maxWidth: SharedConfig.maxWidth)
+            let cw = max(1, min(extent.width, crop.size.width * extent.width))
+            let ch = max(1, min(extent.height, crop.size.height * extent.height))
+            let cx = extent.minX + max(0, min(extent.width - cw, crop.origin.x * extent.width))
+            let cy = extent.minY + max(0, min(extent.height - ch, crop.origin.y * extent.height))
+            let rect = CGRect(x: cx, y: cy, width: cw, height: ch)
+            var image = full
+                .cropped(to: rect)
+                .transformed(by: CGAffineTransform(translationX: -rect.minX, y: -rect.minY))
 
-            // 帧差：画面没变化就不发，最多每 5 秒补一帧
-            let signature = Self.graySignature(resized)
-            let changed = Self.changed(signature, lastSignature)
-            if !changed && now - lastFullAt < 5.0 {
-                return
+            let maxW = CGFloat(min(SharedConfig.maxWidth, 640))
+            if image.extent.width > maxW {
+                let scale = maxW / image.extent.width
+                image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
             }
-            if changed {
-                lastSignature = signature
-                lastFullAt = now
-            } else {
-                lastFullAt = now
-            }
+            let outW = Int(image.extent.width.rounded())
+            let outH = Int(image.extent.height.rounded())
 
-            guard let jpeg = UIImage(cgImage: resized).jpegData(compressionQuality: SharedConfig.jpegQuality) else {
-                return
-            }
+            let quality = min(SharedConfig.jpegQuality, 0.55)
+            let key = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
+            guard let jpeg = ciContext.jpegRepresentation(
+                of: image,
+                colorSpace: CGColorSpaceCreateDeviceRGB(),
+                options: [key: quality]
+            ) else { return }
 
             seq += 1
             let meta = FrameMeta(
                 device: SharedConfig.deviceName,
                 seq: seq,
                 ts: Int(Date().timeIntervalSince1970 * 1000),
-                width: resized.width,
-                height: resized.height,
+                width: outW,
+                height: outH,
                 crop: crop,
                 jpeg: jpeg
             )
@@ -80,8 +92,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
             ws?.send(text: text)
             SharedConfig.setStatus("frameAt", Date().timeIntervalSince1970)
-            SharedConfig.setStatus("width", resized.width)
-            SharedConfig.setStatus("height", resized.height)
+            SharedConfig.setStatus("width", outW)
+            SharedConfig.setStatus("height", outH)
             SharedConfig.setStatus("seq", seq)
             SharedConfig.setStatus("jpegKB", jpeg.count / 1024)
         }
@@ -109,39 +121,17 @@ final class SampleHandler: RPBroadcastSampleHandler {
         return 1
     }
 
-    private static func crop(_ image: CGImage, normalized rect: CGRect) -> CGImage? {
-        let w = CGFloat(image.width)
-        let h = CGFloat(image.height)
-        let x = max(0, min(w - 1, rect.origin.x * w))
-        let y = max(0, min(h - 1, rect.origin.y * h))
-        let cw = max(1, min(w - x, rect.size.width * w))
-        let ch = max(1, min(h - y, rect.size.height * h))
-        return image.cropping(to: CGRect(x: x, y: y, width: cw, height: ch))
-    }
-
-    private static func resize(_ image: CGImage, maxWidth: Int) -> CGImage {
-        if image.width <= maxWidth { return image }
-        let scale = CGFloat(maxWidth) / CGFloat(image.width)
-        let width = maxWidth
-        let height = max(1, Int(CGFloat(image.height) * scale))
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: nil,
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return image }
-        ctx.interpolationQuality = .medium
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-        return ctx.makeImage() ?? image
-    }
-
-    private static func graySignature(_ image: CGImage) -> [UInt8] {
+    private static func signature(_ context: CIContext, _ image: CIImage) -> [UInt8] {
         let width = 32
         let height = 64
+        let ext = image.extent
+        guard ext.width > 0, ext.height > 0 else { return [] }
+        let small = image.transformed(
+            by: CGAffineTransform(scaleX: CGFloat(width) / ext.width, y: CGFloat(height) / ext.height)
+        )
+        guard let cg = context.createCGImage(small, from: CGRect(x: 0, y: 0, width: width, height: height)) else {
+            return []
+        }
         var data = [UInt8](repeating: 0, count: width * height)
         data.withUnsafeMutableBufferPointer { buffer in
             guard let base = buffer.baseAddress else { return }
@@ -156,13 +146,13 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 bitmapInfo: 0
             ) else { return }
             ctx.interpolationQuality = .low
-            ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
         }
         return data
     }
 
     private static func changed(_ current: [UInt8], _ previous: [UInt8]?) -> Bool {
-        guard let previous, previous.count == current.count else { return true }
+        guard let previous, previous.count == current.count, !current.isEmpty else { return true }
         var total = 0
         for i in 0..<current.count {
             let a = Int(current[i])

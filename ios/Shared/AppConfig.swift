@@ -34,7 +34,7 @@ enum SharedConfig {
             "port": defaultPort,
             "token": defaultToken,
             "deviceName": "iphone12",
-            "fps": 5,
+            "fps": 12,
             "maxWidth": 720,
             "jpegQuality": 0.60,
             "cropX": 0.0,

@@ -4,6 +4,8 @@ struct DashboardView: View {
     @ObservedObject var model: AppModel
     @ObservedObject var trigger: BroadcastTrigger
 
+    @AppStorage("fps", store: SharedConfig.defaults) private var fps = 12
+
     private var ios: IosStatus? { model.ios }
     private var services: ServiceStatus? { model.control?.services }
     private var agent: AgentStatus? { model.control?.agent }
@@ -110,6 +112,19 @@ struct DashboardView: View {
                         AppLinks.openWeChat()
                     }
                 }
+            }
+
+            HStack(spacing: 8) {
+                Text("画面帧率").font(.system(size: 12)).foregroundColor(.secondary)
+                Picker("画面帧率", selection: Binding(
+                    get: { fps >= 10 ? 2 : fps >= 5 ? 1 : 0 },
+                    set: { fps = [3, 6, 12][$0] }
+                )) {
+                    Text("低").tag(0)
+                    Text("中").tag(1)
+                    Text("高").tag(2)
+                }
+                .pickerStyle(.segmented)
             }
 
             if !model.broadcastExt {

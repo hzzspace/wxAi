@@ -81,6 +81,7 @@ export default function DeviceDetail() {
   const [features, setFeatures] = useState<Record<string, any>>({});
   const [logs, setLogs] = useState<any[]>([]);
   const [tick, setTick] = useState(0);
+  const [streamKey, setStreamKey] = useState(0);
 
   const loadStatus = () =>
     fetch(`${API}/ios/${id}/status`).then((r) => r.json()).then((j) => setStatus(j.data)).catch(() => undefined);
@@ -112,8 +113,24 @@ export default function DeviceDetail() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
 
-  const live = !!status?.frameConnected && (status?.age ?? 999) < 10;
+  const live = !!status?.frameConnected && (status?.age ?? 999) < 25;
   const esp32 = control?.esp32 || {};
+
+  // 流断了/长时间没帧时自动重连 MJPEG（保留最后一帧，不闪白）
+  useEffect(() => {
+    if ((status?.age ?? 0) > 30) {
+      const t = setTimeout(() => setStreamKey((k) => k + 1), 3000);
+      return () => clearTimeout(t);
+    }
+  }, [status?.age]);
+
+  const pcEspText = esp32.connected
+    ? `已连接${esp32.ip ? ' ' + esp32.ip : ''}`
+    : String(esp32.reason || '').startsWith('unreachable')
+    ? `PC 不可达${esp32.ip ? ' ' + esp32.ip : ''}`
+    : '未连接';
+  const bleText =
+    esp32.ble === true ? 'BLE 已连' : esp32.ble === false ? 'BLE 断开' : esp32.connected ? '未知' : '需 PC 可达 ESP32';
 
   const autoCalibrate = async () => {
     try {
@@ -178,17 +195,18 @@ export default function DeviceDetail() {
     <div style={{ width: 230, margin: '0 auto' }}>
       <div style={{ position: 'relative', borderRadius: 40, padding: 9, background: '#1d1d20', boxShadow: '0 18px 40px rgba(0,0,0,.35)' }}>
         <div style={{ position: 'relative', borderRadius: 32, overflow: 'hidden', aspectRatio: '1170 / 2532', background: '#000' }}>
-          {live ? (
-            <img
-              src={`${API}/ios/${id}/frame.jpg?t=${tick}`}
-              alt={id}
-              style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
-            />
-          ) : (
-            <div style={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center', color: '#4e5969', textAlign: 'center', padding: 20 }}>
+          <img
+            key={streamKey}
+            src={`${API}/ios/${id}/stream.mjpg`}
+            alt={id}
+            onError={() => setStreamKey((k) => k + 1)}
+            style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+          />
+          {!live && (
+            <div style={{ position: 'absolute', inset: 0, background: 'rgba(0,0,0,.55)', display: 'grid', placeItems: 'center', color: '#c9d1e3', textAlign: 'center', padding: 20 }}>
               <div>
                 <MobileOutlined style={{ fontSize: 34 }} />
-                <div style={{ marginTop: 8, fontSize: 12 }}>等待画面</div>
+                <div style={{ marginTop: 8, fontSize: 12 }}>等待画面…</div>
               </div>
             </div>
           )}
@@ -206,8 +224,8 @@ export default function DeviceDetail() {
     <Card size="small" title="链路状态" style={{ borderRadius: 12 }}>
       {[
         ['PC ↔ iPhone（画面）', live, live ? '实时' : status?.frameConnected ? '已连但无帧' : '未连'],
-        ['PC ↔ ESP32（WiFi/TCP）', !!esp32.connected, esp32.connected ? '已连接' : '未连接'],
-        ['ESP32 ↔ iPhone（BLE HID）', esp32.ble === true, esp32.ble === true ? 'BLE 已连' : esp32.ble === false ? '断开' : '未知'],
+        ['PC ↔ ESP32（WiFi/TCP）', !!esp32.connected, pcEspText],
+        ['ESP32 ↔ iPhone（BLE HID）', esp32.ble === true, bleText],
         ['iPhone 键盘扩展', (status?.keyboardClients ?? 0) > 0, `${status?.keyboardClients ?? 0} 个`],
       ].map(([label, ok, text]) => (
         <div key={String(label)} style={{ display: 'flex', justifyContent: 'space-between', padding: '6px 0' }}>

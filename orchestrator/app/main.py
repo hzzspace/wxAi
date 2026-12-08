@@ -23,10 +23,14 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 
 from . import inspection as insp
+from . import esp32_probe
+
+# ESP32 直连探测状态（后台每 3s 更新）
+ESP32_STATE: dict[str, Any] = {"connected": False, "ble": None, "ip": None, "reason": "init"}
 
 # ----------------------------------------------------------------------------
 # 内存数据
@@ -239,7 +243,21 @@ def make_log(level: str, node: str, msg: str, account: str = "胡了", device: s
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # 不再生成任何模拟日志：日志只来自真实 agent 事件 / 人工操作
-    yield
+    task = asyncio.create_task(_esp32_loop())
+    try:
+        yield
+    finally:
+        task.cancel()
+
+
+async def _esp32_loop() -> None:
+    while True:
+        try:
+            state = await asyncio.to_thread(esp32_probe.probe)
+            ESP32_STATE.update(state)
+        except Exception:  # noqa: BLE001
+            ESP32_STATE.update({"connected": False, "ble": None, "reason": "probe_error"})
+        await asyncio.sleep(3)
 
 
 app = FastAPI(title="wxAi Orchestrator", version="0.1.0", lifespan=lifespan)
@@ -554,7 +572,8 @@ async def agent_event(body: AgentEvent):
 
 
 class KeyboardSend(BaseModel):
-    text: str
+    text: str = ""
+    type: str = "insert"
 
 
 @app.websocket("/ws/ios/frame")
@@ -639,7 +658,10 @@ async def ios_frame_jpg():
 
 @app.post("/api/v1/ios/keyboard")
 async def ios_keyboard_send(body: KeyboardSend):
-    payload = json.dumps({"type": "insert", "text": body.text}, ensure_ascii=False)
+    if body.type == "send":
+        payload = json.dumps({"type": "send"}, ensure_ascii=False)
+    else:
+        payload = json.dumps({"type": "insert", "text": body.text}, ensure_ascii=False)
     sent = 0
     dead = []
     for ws in list(IOS_KEYBOARD):
@@ -716,11 +738,54 @@ async def ios_device_frame(device: str):
     return Response(content=jpeg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
+@app.get("/api/v1/ios/{device}/stream.mjpg")
+async def ios_device_stream(device: str):
+    """MJPEG 连续推流：一次请求持续出帧，控制台不再轮询图片，延迟更低、不闪。"""
+
+    async def gen():
+        last_seq = None
+        try:
+            while True:
+                slot = IOS_DEVICES.get(device)
+                jpeg = slot.get("jpeg") if slot else None
+                if not jpeg:
+                    await asyncio.sleep(0.3)
+                    continue
+                seq = (slot.get("meta") or {}).get("seq")
+                if seq != last_seq:
+                    last_seq = seq
+                    yield (
+                        b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                        + str(len(jpeg)).encode()
+                        + b"\r\n\r\n"
+                        + jpeg
+                        + b"\r\n"
+                    )
+                    await asyncio.sleep(0.03)
+                else:
+                    # 空闲时保留最后一帧（保活），避免浏览器清空画面
+                    yield (
+                        b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                        + str(len(jpeg)).encode()
+                        + b"\r\n\r\n"
+                        + jpeg
+                        + b"\r\n"
+                    )
+                    await asyncio.sleep(0.8)
+        except asyncio.CancelledError:
+            return
+
+    return StreamingResponse(gen(), media_type="multipart/x-mixed-replace; boundary=frame")
+
+
 @app.post("/api/v1/ios/{device}/keyboard")
 async def ios_device_keyboard(device: str, body: KeyboardSend):
     slot = IOS_DEVICES.get(device)
     targets = list(slot["keyboards"]) if slot else []
-    payload = json.dumps({"type": "insert", "text": body.text}, ensure_ascii=False)
+    if body.type == "send":
+        payload = json.dumps({"type": "send"}, ensure_ascii=False)
+    else:
+        payload = json.dumps({"type": "insert", "text": body.text}, ensure_ascii=False)
     sent = 0
     dead = []
     for ws in targets:
@@ -847,8 +912,9 @@ async def control_status(request: Request):
                 "age": round(time.time() - IOS_LATEST["receivedAt"], 2) if IOS_LATEST else None,
             },
             "esp32": {
-                "connected": bool(acc.get("esp32")),
-                "ble": acc.get("ble"),
+                **ESP32_STATE,
+                "connected": bool(acc.get("esp32")) or bool(ESP32_STATE.get("connected")),
+                "ble": acc.get("ble") if acc.get("ble") is not None else ESP32_STATE.get("ble"),
             },
             "pids": dict(CONTROL_PIDS),
         },

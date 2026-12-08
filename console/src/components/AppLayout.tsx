@@ -7,7 +7,6 @@ import {
   TeamOutlined,
   MobileOutlined,
   ThunderboltOutlined,
-  BarChartOutlined,
   SettingOutlined,
   SunOutlined,
   MoonOutlined,
@@ -28,8 +27,7 @@ const items = [
   { key: '/devices', icon: <MobileOutlined />, label: '设备' },
   { key: '/inspect', icon: <ThunderboltOutlined />, label: '巡检队列' },
   { key: '/groups', icon: <TeamOutlined />, label: '监听群组' },
-  { key: '/logs/board', icon: <BarChartOutlined />, label: '日志看板' },
-  { key: '/logs', icon: <FileTextOutlined />, label: '实时日志' },
+  { key: '/logs', icon: <FileTextOutlined />, label: '日志' },
   { key: '/settings', icon: <SettingOutlined />, label: '系统设置' },
 ];
 
@@ -145,7 +143,7 @@ export default function AppLayout() {
             <Button type="text" icon={theme === 'light' ? <MoonOutlined /> : <SunOutlined />} onClick={toggleTheme} />
           </Tooltip>
           <Badge count={errors} size="small" offset={[-2, 2]}>
-            <Button type="text" icon={<BellOutlined />} onClick={() => nav('/logs/board')} />
+            <Button type="text" icon={<BellOutlined />} onClick={() => nav('/logs')} />
           </Badge>
           <Avatar size={30} icon={<UserOutlined />} style={{ background: '#3370ff' }} />
         </Header>

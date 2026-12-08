@@ -210,22 +210,33 @@ class IosSession:
             return {"ok": True, "dryRun": True, "chars": len(text)}
 
         payload = json.dumps({"text": text}, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(
-            f"{self.base}/api/v1/ios/keyboard",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
+        device = getattr(self.cfg, "ios_device_name", "iphone12")
+        path = f"/api/v1/ios/{device}/keyboard"
+
+        def post(body: dict) -> dict:
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            req = urllib.request.Request(
+                f"{self.base}{path}",
+                data=data,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
             with urllib.request.urlopen(req, timeout=3) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+                return json.loads(resp.read().decode("utf-8"))
+
+        try:
+            data = post({"type": "insert", "text": text})
         except Exception as exc:  # noqa: BLE001
             raise SafetyAbort(f"键盘扩展发送失败：{exc}") from exc
         sent = int((data.get("data") or {}).get("sent") or 0)
         if sent <= 0:
             raise SafetyAbort("键盘扩展未连接；请在微信里切换到 wxAi Keyboard")
 
-        # 键盘写入后，用 BLE HID 回车发送
-        self.link.press_enter()
-        time.sleep(0.4)
+        # 用自定义键盘直接回车发送（不再依赖 ESP32 回车；ESP32 只负责点按）
+        time.sleep(0.12)
+        try:
+            post({"type": "send"})
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(0.2)
         return {"ok": True, "sent": sent, "chars": len(text)}
