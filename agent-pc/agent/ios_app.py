@@ -89,6 +89,7 @@ class IosSession:
         self._profile_mtime = self._mtime()
         self._calib = None
         self._calib_mtime = -1.0
+        self._typed_partial = False
 
     # ------------------------------------------------------------- 指针校准
     def _calib_path(self) -> Path:
@@ -176,24 +177,95 @@ class IosSession:
         except Exception:  # noqa: BLE001
             pass
 
+    def _kb_clients(self) -> int:
+        device = getattr(self.cfg, "ios_device_name", "iphone12")
+        try:
+            with urllib.request.urlopen(f"{self.base}/api/v1/ios/{device}/status", timeout=2) as resp:
+                return int((json.loads(resp.read().decode("utf-8")).get("data") or {}).get("keyboardClients") or 0)
+        except Exception:  # noqa: BLE001
+            return 0
+
+    def _ensure_keyboard(self) -> bool:
+        """键盘没弹出来时，用校准过的输入框锚点点一下，再等扩展连上。"""
+        if self._kb_clients() > 0:
+            return True
+        if not self._tap_anchor("chatInput"):
+            return False
+        for _ in range(6):
+            time.sleep(0.35)
+            if self._kb_clients() > 0:
+                return True
+        return False
+
     # ------------------------------------------------------------- 反 @ / 引用
+    def _ocr_region(self, frame, y0: float, y1: float):
+        """OCR 屏幕纵向一段，返回 [(text, rect)]（rect 已换算成整帧坐标）。"""
+        rect = Rect(0, int(frame.height * y0), frame.width, max(1, int(frame.height * (y1 - y0))))
+        try:
+            items = self.ocr.read(crop_frame(frame, rect))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("区域 OCR 失败：%s", exc)
+            return []
+        return [
+            (str(it.text or ""), Rect(it.rect.x + rect.x, it.rect.y + rect.y, it.rect.w, it.rect.h))
+            for it in items
+            if str(it.text or "").strip()
+        ]
+
+    def _can_quote(self) -> bool:
+        """引用要点到屏幕中部的消息：锚点必须上下都有，否则映射不可信。"""
+        c = self._calib_obj()
+        if not c.anchors or self._anchor("chatInput") is None:
+            return False
+        h = float(c.height or 1384)
+        ys = [a.py for a in c.anchors]
+        return min(ys) < h * 0.40 and max(ys) > h * 0.60
+
     def _mention_reply(self, sender: str, text: str) -> str | None:
-        """真实 @：输入 @ → 点搜索框 → 输入昵称 → 点第一个结果 → 输入正文 → 发送。"""
-        search = self._anchor("mentionSearch")
-        first = self._anchor("mentionFirst")
-        if not search or not first:
+        """真实 @：输入 @ → 点面板搜索框 → 输入昵称 → 点结果 → 空格 → 正文 → 发送。
+
+        每一步都先 OCR 验证面板/结果，验证失败就放弃（由上层回退），避免点到聊天区乱发。
+        """
+        search_anchor = self._anchor("mentionSearch")
+        first_anchor = self._anchor("mentionFirst")
+        if not search_anchor or not first_anchor:
             log.warning("未校准反@锚点 mentionSearch / mentionFirst，跳过真实 @")
             return None
         if self._insert("@") <= 0:
             return None
-        time.sleep(0.45)
-        self._tap_counts(search.dx, search.dy)
-        time.sleep(0.25)
+        self._typed_partial = True
+        time.sleep(0.6)
+        frame = self.fresh_frame()
+        panel = self._ocr_region(frame, 0.40, 0.98)
+        search = next(((t, r) for t, r in panel if "搜索" in t and len(t) <= 6), None)
+        if search is None:
+            log.warning("输入 @ 后没检测到提醒人搜索框，放弃真实 @")
+            return None
+        sr = search[1]
+        if not self._tap_px(sr.cx, sr.cy):
+            self._tap_counts(search_anchor.dx, search_anchor.dy)
+        time.sleep(0.3)
         if sender:
             self._insert(sender)
-            time.sleep(0.55)
-        self._tap_counts(first.dx, first.dy)
-        time.sleep(0.3)
+            time.sleep(0.65)
+            frame = self.fresh_frame()
+            panel = self._ocr_region(frame, 0.40, 0.98)
+            hits = [
+                (t, r)
+                for t, r in panel
+                if sender in t and not t.strip().startswith("@") and len(t) <= 30
+            ]
+            target = min(hits, key=lambda tr: tr[1].y) if hits else None
+            if target is not None:
+                if not self._tap_px(target[1].cx, target[1].cy):
+                    self._tap_counts(first_anchor.dx, first_anchor.dy)
+            else:
+                log.warning("@ 面板里没 OCR 到「%s」，按校准的第一个结果点按", sender)
+                self._tap_counts(first_anchor.dx, first_anchor.dy)
+        else:
+            self._tap_counts(first_anchor.dx, first_anchor.dy)
+        time.sleep(0.35)
+        self._insert(" ")
         if self._insert(text) <= 0:
             return None
         time.sleep(0.15)
@@ -203,32 +275,33 @@ class IosSession:
 
     def _quote_reply(self, line: ChatLine | None, sender: str, text: str) -> str | None:
         """高级：长按原消息 → 点「引用」→ 再真实 @ → 输入正文 → 发送。"""
-        if line is None:
+        if line is None or not self._can_quote():
             return None
         cx = line.rect.x + line.rect.w // 2
         cy = line.rect.y + line.rect.h // 2
         if not self._press_px(cx, cy, hold_ms=900):
             return None
-        time.sleep(0.75)
-        frame = self.frame()
-        rect = Rect(0, int(frame.height * 0.15), frame.width, int(frame.height * 0.7))
-        try:
-            items = self.ocr.read(crop_frame(frame, rect))
-        except Exception as exc:  # noqa: BLE001
-            log.warning("引用菜单 OCR 失败：%s", exc)
-            return None
-        target = None
-        for it in items:
-            t = (it.text or "").replace(" ", "").strip()
-            if "引用" in t and len(t) <= 6:
-                target = it
+        time.sleep(0.8)
+        frame = self.fresh_frame()
+        found = None
+        for y0, y1 in ((0.10, 0.90), (0.05, 0.98)):
+            for t, r in self._ocr_region(frame, y0, y1):
+                tt = t.replace(" ", "").strip()
+                if "引用" in tt and len(tt) <= 6:
+                    found = (tt, r)
+                    break
+            if found:
                 break
-        if target is None:
-            log.warning("长按后没找到「引用」菜单项")
+        if found is None:
+            log.warning("长按后没找到「引用」菜单项，取消本次引用")
+            # 点回输入框，关掉菜单，避免影响后续纯文本回复
+            if not self._tap_anchor("chatInput"):
+                self.link.click()
+            time.sleep(0.3)
             return None
-        if not self._tap_px(rect.x + target.rect.cx, rect.y + target.rect.cy):
+        if not self._tap_px(found[1].cx, found[1].cy):
             return None
-        time.sleep(0.5)
+        time.sleep(0.55)
         return self._mention_reply(sender, text)
 
 
@@ -294,6 +367,20 @@ class IosSession:
             self._last_seq = seq
         return self._frame
 
+    def fresh_frame(self, timeout: float = 2.5) -> Frame:
+        """等下一帧（界面刚变化时，避免 OCR 到旧画面）。"""
+        last = self._last_seq
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                seq = int((self._status() or {}).get("seq") or 0)
+            except Exception:  # noqa: BLE001
+                break
+            if self._frame is None or seq != last:
+                return self.frame()
+            time.sleep(0.1)
+        return self.frame()
+
     def title_text(self, frame: Frame | None = None) -> str:
         frame = frame or self.frame()
         self._reload_profile()
@@ -351,13 +438,17 @@ class IosSession:
             return {"ok": True, "dryRun": True, "chars": len(text), "text": text}
 
         style = (style or getattr(self.cfg, "reply_style", "quote") or "quote").lower()
-        sender = str(getattr(quote_line, "sender", "") or "").strip()
+        sender = str(getattr(quote_line, "sender", "") or "").strip().strip("：:").strip()
         if len(sender) > 20 or "\n" in sender:
             sender = ""
+
+        if not self._ensure_keyboard():
+            log.info("键盘扩展未就绪；若已校准 chatInput 会自动点开，否则请手动切到 wxAi Keyboard")
 
         # 真实 @ 需要先校准指针锚点（mentionSearch / mentionFirst）；没校准就退回纯文本。
         rich = False
         actual = None
+        self._typed_partial = False
         if style in ("at", "quote") and sender and self._calib_obj().ready():
             fn = self._quote_reply if style == "quote" else (lambda line, s, t: self._mention_reply(s, t))
             try:
@@ -369,9 +460,12 @@ class IosSession:
                 rich = True
                 sent = 1
             else:
-                log.warning("反@/引用未完成，清理输入框后改发纯文本")
-                self._kb_clear(60)
-                time.sleep(0.3)
+                if self._typed_partial:
+                    log.warning("反@/引用未完成，清理输入框后改发纯文本")
+                    self._kb_clear(48)
+                    time.sleep(0.3)
+                else:
+                    log.warning("反@/引用未开始（锚点或界面不满足），直接发纯文本")
         if not rich:
             try:
                 sent = self._insert(text)

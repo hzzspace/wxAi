@@ -151,16 +151,19 @@ class Pipeline:
             return any(k and k in text for k in kws)
         return True
 
-    def _rate_limit(self, group: str) -> bool:
-        wait = self.bucket.wait_seconds()
-        if wait > 0:
-            log.info("单号限速，需等待 %.1fs，本条暂不处理", wait)
-            return False
-        last = self.last_group_at.get(group, 0.0)
-        gap = self.cfg.per_group_seconds - (time.time() - last)
-        if gap > 0:
-            log.info("单群间隔不足（%.1fs），本条暂不处理", gap)
-            return False
+    def _rate_limit(self, group: str, max_wait: float = 3.0) -> bool:
+        """限速检查：短等待能过就等，过不了就返回 False（调用方不标记已处理，下一轮重试，避免漏消息）。"""
+        deadline = time.time() + max_wait
+        while True:
+            wait = self.bucket.wait_seconds()
+            gap = self.cfg.per_group_seconds - (time.time() - self.last_group_at.get(group, 0.0))
+            need = max(wait, gap)
+            if need <= 0:
+                break
+            if time.time() + need > deadline:
+                log.info("单号/单群限速，需等待 %.1fs，本条下一轮再处理", need)
+                return False
+            time.sleep(min(need, 0.5))
         self.bucket.take()
         self.last_group_at[group] = time.time()
         return True
@@ -182,6 +185,12 @@ class Pipeline:
         if not self._should_answer(question):
             self.stats.skipped += 1
             return {"ok": False, "skipped": "trigger", "traceId": trace_id}
+
+        # 先等限速窗口；过不了就不入队、不让调用方标记已读，下一轮重试（不漏消息）。
+        if not self._rate_limit(group):
+            self.stats.skipped += 1
+            return {"ok": False, "skipped": "rate-pending", "ratePending": True, "traceId": trace_id}
+
         qid = ""
         if self.events:
             matched = next(
@@ -196,11 +205,6 @@ class Pipeline:
         def mark(status: str, error: str = "", reply: str = "") -> None:
             if qid and self.events:
                 self.events.set_status(qid, status, error=error, reply=reply)
-
-        if not self._rate_limit(group):
-            self.stats.skipped += 1
-            mark("skipped", "rate")
-            return {"ok": False, "skipped": "rate", "traceId": trace_id}
 
         if self.events:
             self.events.event("INFO", "触发", f"[{group}] {question[:60]}", trace_id)
@@ -375,25 +379,31 @@ class Pipeline:
         if target is None:
             return False
 
-        self.seen[target.signature] = now
-        if len(self.seen) > 5000:
-            keep = sorted(self.seen.items(), key=lambda kv: kv[1])[-2000:]
-            self.seen = dict(keep)
-
         if spec.require_at and not any(t and t in target.text for t in spec.triggers):
             log.debug("[%s] 未命中触发词 %s，忽略：%s", spec.name, spec.triggers, target.text[:40])
+            self.seen[target.signature] = now
+            self._prune_seen()
             return False
 
         log.info("[%s] 收到：%s", spec.name, target.text[:80])
         qr = spec.match_quick_reply(target.text)
         if qr is not None:
-            self.handle_quick(qr, spec, target, seen_at=frame.ts, dedupe_key=target.signature)
-            return True
-        self.handle(
-            target.text, spec.name, line=target, reply_style=spec.reply_style,
-            group_id=spec.id, seen_at=frame.ts, dedupe_key=target.signature,
-        )
+            res = self.handle_quick(qr, spec, target, seen_at=frame.ts, dedupe_key=target.signature)
+        else:
+            res = self.handle(
+                target.text, spec.name, line=target, reply_style=spec.reply_style,
+                group_id=spec.id, seen_at=frame.ts, dedupe_key=target.signature,
+            )
+        # 被限速挡下的消息不标记已读，下一轮继续处理，避免漏消息。
+        if not (isinstance(res, dict) and res.get("ratePending")):
+            self.seen[target.signature] = now
+            self._prune_seen()
         return True
+
+    def _prune_seen(self) -> None:
+        if len(self.seen) > 5000:
+            keep = sorted(self.seen.items(), key=lambda kv: kv[1])[-2000:]
+            self.seen = dict(keep)
 
     def run_forever(self, max_idle_polls: int | None = None) -> None:
         log.info("开始轮询（dry_run=%s, 账号=%s）", self.cfg.dry_run, self.cfg.account_name)

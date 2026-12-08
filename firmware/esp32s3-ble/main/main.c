@@ -121,7 +121,7 @@ static void handle(cJSON *root)
         cJSON *o = cJSON_CreateObject();
         cJSON_AddBoolToObject(o, "ok", true);
         cJSON_AddStringToObject(o, "device", "wxai-esp32s3");
-        cJSON_AddStringToObject(o, "fw", "0.2.0-serial");
+        cJSON_AddStringToObject(o, "fw", "0.3.0-serial");
         cJSON_AddStringToObject(o, "persona", hid_persona_name());
         cJSON_AddBoolToObject(o, "mounted", hid_ready());
         send_obj(o);

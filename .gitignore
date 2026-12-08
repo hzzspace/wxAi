@@ -27,6 +27,7 @@ firmware/esp32s3-ble/main/wifi_creds.h
 agent-pc/config.json
 agent-pc/calibration.json
 agent-pc/groups.json
+agent-pc/profiles/calib_*.json
 agent-pc/logs/
 runtime/
 agent-pc/artifacts/

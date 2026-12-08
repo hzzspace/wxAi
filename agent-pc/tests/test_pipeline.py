@@ -72,7 +72,8 @@ class TestPipeline(unittest.TestCase):
         p = Pipeline(cfg(per_minute=1), s, FakeBrain())
         p.handle("退款多久", "群")
         res = p.handle("退款多久", "群")
-        self.assertEqual(res.get("skipped"), "rate")
+        self.assertEqual(res.get("skipped"), "rate-pending")
+        self.assertTrue(res.get("ratePending"))
         self.assertEqual(len(s.sent), 1)
 
     def test_group_interval(self):
@@ -80,7 +81,8 @@ class TestPipeline(unittest.TestCase):
         p = Pipeline(cfg(per_minute=100, per_group_seconds=20), s, FakeBrain())
         p.handle("退款多久", "群A")
         res = p.handle("退款多久", "群A")
-        self.assertEqual(res.get("skipped"), "rate")
+        self.assertEqual(res.get("skipped"), "rate-pending")
+        self.assertTrue(res.get("ratePending"))
         # 不同群不受单群间隔影响
         res2 = p.handle("退款多久", "群B")
         self.assertTrue(res2["ok"])

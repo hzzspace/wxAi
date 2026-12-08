@@ -121,6 +121,10 @@ export default function DeviceDetail() {
     let alive = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const tick = async () => {
+      if (document.hidden) {
+        timer = setTimeout(tick, 600);
+        return;
+      }
       try {
         const r = await fetch(`${API}/ios/${id}/frame.jpg?t=${Date.now()}`, { cache: 'no-store' });
         if (r.ok && alive) {

@@ -170,7 +170,7 @@ def attach_sender_labels(lines: Sequence[ChatLine]) -> list[ChatLine]:
             and abs(nxt.rect.x - ln.rect.x) <= 26
         ):
             if not nxt.sender:
-                nxt.sender = ln.text.strip()
+                nxt.sender = ln.text.strip().strip("：:").strip()
             continue
         out.append(ln)
     return out
