@@ -624,12 +624,15 @@ def _is_local(request: Request) -> None:
         raise HTTPException(403, "localhost only")
 
 
-def _port_open(port: int, host: str = "127.0.0.1", timeout: float = 0.4) -> bool:
-    try:
-        with socket.create_connection((host, port), timeout=timeout):
-            return True
-    except OSError:
-        return False
+def _port_open(port: int, host: str = "127.0.0.1", timeout: float = 0.3) -> bool:
+    # Vite 等开发服务器可能只监听 ::1（IPv6），所以两个 loopback 都试一下。
+    for candidate in (host, "::1"):
+        try:
+            with socket.create_connection((candidate, port), timeout=timeout):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def _pid_alive(pid: int | None) -> bool:
