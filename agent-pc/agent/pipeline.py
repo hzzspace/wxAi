@@ -279,7 +279,7 @@ class Pipeline:
         if self.stats.polls % 20 == 1:
             self._reload_groups_if_changed()
             self._reload_config_if_changed()
-        if self.events and self.stats.polls % 100 == 1:
+        if self.events and self.stats.polls % 10 == 1:
             link = getattr(self.session, "link", None)
             esp32 = bool(getattr(link, "physical", False))
             ble = None

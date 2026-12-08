@@ -108,6 +108,13 @@ def _discover(port: int = 3233, timeout: float = 1.0) -> str | None:
 
 def probe() -> dict:
     cfg = _config()
+    if str(cfg.get("esp32_transport") or "").lower() == "serial":
+        return {
+            "connected": None,
+            "ble": None,
+            "ip": cfg.get("esp32_serial_port") or "COM5",
+            "reason": "serial_managed_by_agent",
+        }
     token = str(cfg.get("esp32_token") or "")
     port = int(cfg.get("esp32_port") or 3232)
     host = str(cfg.get("esp32_host") or "").strip()

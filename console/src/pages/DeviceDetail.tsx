@@ -126,6 +126,8 @@ export default function DeviceDetail() {
 
   const pcEspText = esp32.connected
     ? `已连接${esp32.ip ? ' ' + esp32.ip : ''}`
+    : String(esp32.reason || '').startsWith('serial_managed')
+    ? `串口 ${esp32.ip || ''}（由 agent 管理）`
     : String(esp32.reason || '').startsWith('unreachable')
     ? `PC 不可达${esp32.ip ? ' ' + esp32.ip : ''}`
     : '未连接';

@@ -37,6 +37,9 @@ class AgentConfig:
     esp32_discovery_port: int = int(_env("WXAI_ESP32_DISCOVERY_PORT", "3233"))
     esp32_serial: str = field(default_factory=lambda: _env("WXAI_ESP32_SERIAL", ""))
     esp32_token: str = field(default_factory=lambda: _env("WXAI_ESP32_TOKEN", ""))
+    esp32_transport: str = field(default_factory=lambda: _env("WXAI_ESP32_TRANSPORT", "serial"))
+    esp32_serial_port: str = field(default_factory=lambda: _env("WXAI_ESP32_COM", "COM5"))
+    esp32_baud: int = int(_env("WXAI_ESP32_BAUD", "115200"))
     esp32_timeout: float = 1.5
     persona: str = field(default_factory=lambda: _env("WXAI_PERSONA", "standard"))  # safe / standard / fast
 

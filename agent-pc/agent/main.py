@@ -51,6 +51,10 @@ def build_real(cfg: AgentConfig):
     from .ocr import RapidOcr
 
     link = Esp32Link(cfg)
+    if getattr(cfg, "esp32_transport", "wifi") == "serial":
+        from .serial_link import SerialLink
+
+        link = SerialLink(cfg)
     if not cfg.dry_run and not link.connect():
         # 文本回复走 iPhone 键盘扩展，不再依赖 ESP32 回车；ESP32 仅用于点按类操作。
         log.warning("ESP32 不可达：文本回复仍可经键盘扩展发送；点按类操作需 ESP32 在线")
@@ -190,7 +194,16 @@ def cmd_mock(cfg: AgentConfig, brain_url: str, questions: list[str]) -> int:
 def cmd_run(cfg: AgentConfig, once: bool) -> int:
     pipeline, link = build_real(cfg)
     if pipeline.events:
-        pipeline.events.heartbeat(online=True, device=link.physical, adapter=cfg.device, dryRun=cfg.dry_run)
+        esp32 = bool(getattr(link, "physical", False))
+        ble = None
+        try:
+            if esp32:
+                ble = bool((link.status() or {}).get("mounted"))
+        except Exception:  # noqa: BLE001
+            ble = None
+        pipeline.events.heartbeat(
+            online=True, device=esp32, esp32=esp32, ble=ble, adapter=cfg.device, dryRun=cfg.dry_run
+        )
     if not cfg.dry_run and pipeline.brain.health().get("engine") != "ready":
         raise SafetyAbort("Brain 未就绪，拒绝进入可发送状态")
     groups = pipeline.registry.enabled
