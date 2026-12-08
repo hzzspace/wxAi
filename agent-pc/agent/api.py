@@ -151,3 +151,10 @@ class EventClient:
             )
         except ApiError as exc:
             log.debug("巡检状态回写失败：%s", exc)
+
+    def bump(self, flag: str) -> None:
+        """记录功能开关的真实使用次数（只在真的用到了才加）。"""
+        try:
+            _post(f"{self.base_url}/api/v1/inspect/flags/{flag}/usage", {}, timeout=self.timeout)
+        except ApiError as exc:
+            log.debug("功能计数失败：%s", exc)

@@ -18,6 +18,12 @@ void hid_release_all(void);
 void hid_mouse_set_screen(int x, int y, int w, int h);
 void hid_mouse_abs(int x, int y);
 void hid_mouse_rel(int dx, int dy);
+/* 归位：连续向左上推到屏幕角落，得到确定的起点；再偏移几像素避免贴边点不中 */
+void hid_mouse_home(void);
+/* 慢速相对移动：按 step 计数逐包发送，接近 1:1，便于校准与精确点按 */
+void hid_mouse_slow(int dx, int dy, int step, int delay_ms);
+/* 长按左键 hold_ms 毫秒（用于微信「引用」菜单） */
+void hid_mouse_press(uint16_t hold_ms);
 void hid_mouse_click(uint8_t button, int count);
 void hid_mouse_wheel(int delta);
 

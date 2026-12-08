@@ -29,6 +29,7 @@ class ChatLine:
     rect: Rect
     is_self: bool = False
     conf: float = 0.0
+    sender: str = ""
 
     @property
     def signature(self) -> str:

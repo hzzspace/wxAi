@@ -166,6 +166,12 @@ AGENT_DIR = ROOT / "agent-pc"
 RUNTIME = ROOT / "runtime"
 RUNTIME.mkdir(parents=True, exist_ok=True)
 IOS_PROFILE = AGENT_DIR / "profiles" / "ios_iphone12_app.json"
+AGENT_CONTROL = "http://127.0.0.1:8011"
+
+
+def _calib_file(device: str) -> Path:
+    safe = "".join(c for c in (device or "iphone12") if c.isalnum() or c in "-_") or "iphone12"
+    return AGENT_DIR / "profiles" / f"calib_{safe}.json"
 CONTROL_PIDS: dict[str, int] = {}
 
 # 流程节点（与前端 workflowData.ts 对齐）
@@ -574,6 +580,7 @@ async def agent_event(body: AgentEvent):
 class KeyboardSend(BaseModel):
     text: str = ""
     type: str = "insert"
+    count: int = 1
 
 
 @app.websocket("/ws/ios/frame")
@@ -660,13 +667,19 @@ async def ios_frame_jpg():
 async def ios_keyboard_send(body: KeyboardSend):
     if body.type == "send":
         payload = json.dumps({"type": "send"}, ensure_ascii=False)
+        times = 1
+    elif body.type == "delete":
+        payload = json.dumps({"type": "delete"}, ensure_ascii=False)
+        times = max(1, min(int(body.count or 1), 400))
     else:
         payload = json.dumps({"type": "insert", "text": body.text}, ensure_ascii=False)
+        times = 1
     sent = 0
     dead = []
     for ws in list(IOS_KEYBOARD):
         try:
-            await ws.send_text(payload)
+            for _ in range(times):
+                await ws.send_text(payload)
             sent += 1
         except Exception:  # noqa: BLE001
             dead.append(ws)
@@ -1152,3 +1165,79 @@ async def websocket(ws: WebSocket):
         pass
     finally:
         await hub.disconnect(ws)
+
+
+# ----------------------------------------------------------------------------
+# 指针校准（反 @ / 引用需要精确点按）：数据落在 agent-pc/profiles/calib_*.json，
+# 实时动作转发给 agent 的本地控制口 127.0.0.1:8011。
+# ----------------------------------------------------------------------------
+
+def _forward_control(action: str, payload: dict[str, Any] | None = None) -> dict:
+    import urllib.request
+
+    url = f"{AGENT_CONTROL}/{action}"
+    body = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+@app.get("/api/v1/ios/{device}/calib")
+async def ios_calib_get(device: str):
+    p = _calib_file(device)
+    if not p.exists():
+        return {"code": 0, "data": {"width": 0, "height": 0, "anchors": [], "ready": False}}
+    data = json.loads(p.read_text("utf-8"))
+    data["ready"] = bool(data.get("anchors"))
+    return {"code": 0, "data": data}
+
+
+@app.put("/api/v1/ios/{device}/calib")
+async def ios_calib_put(device: str, request: Request):
+    body = await request.json()
+    anchors = []
+    for a in body.get("anchors") or []:
+        try:
+            anchors.append({
+                "name": str(a.get("name") or ""),
+                "px": int(a.get("px", 0)),
+                "py": int(a.get("py", 0)),
+                "dx": int(a.get("dx", 0)),
+                "dy": int(a.get("dy", 0)),
+            })
+        except (TypeError, ValueError):
+            continue
+    data = {"width": int(body.get("width", 0)), "height": int(body.get("height", 0)), "anchors": anchors}
+    p = _calib_file(device)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(data, ensure_ascii=False, indent=1), "utf-8")
+    make_log("INFO", "校准", f"[{device}] 指针锚点已保存 {len(anchors)} 个", device=device)
+    return {"code": 0, "data": {**data, "ready": bool(anchors)}}
+
+
+@app.delete("/api/v1/ios/{device}/calib/anchor/{name}")
+async def ios_calib_delete(device: str, name: str):
+    p = _calib_file(device)
+    if not p.exists():
+        return {"code": 0, "data": {"removed": False}}
+    data = json.loads(p.read_text("utf-8"))
+    before = len(data.get("anchors") or [])
+    data["anchors"] = [a for a in (data.get("anchors") or []) if a.get("name") != name]
+    p.write_text(json.dumps(data, ensure_ascii=False, indent=1), "utf-8")
+    return {"code": 0, "data": {"removed": before != len(data["anchors"])}}
+
+
+@app.post("/api/v1/ios/{device}/pointer/{action}")
+async def ios_pointer(device: str, action: str, request: Request):
+    if action not in ("home", "nudge", "click", "press", "tap", "tap_counts", "state"):
+        raise HTTPException(404, "unknown action")
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    name = action
+    try:
+        result = await asyncio.to_thread(_forward_control, name, body)
+        return result
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(503, f"agent 控制口不可用：{exc}") from exc

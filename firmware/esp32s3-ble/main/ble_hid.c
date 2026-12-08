@@ -363,6 +363,61 @@ void hid_mouse_rel(int dx, int dy)
     xSemaphoreGive(s_mtx);
 }
 
+void hid_mouse_home(void)
+{
+    if (!s_mtx) return;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    /* 连续快速推向左上：iOS 指针会在屏幕边缘停住，多次推一定到角落 */
+    for (int i = 0; i < 28; i++) {
+        mouse_send(0, -127, -127, 0);
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    vTaskDelay(pdMS_TO_TICKS(90));
+    /* 回到角落内几像素，避免指针一半在屏幕外点不中 */
+    mouse_send(0, 6, 6, 0);
+    s_last_px_x = 6;
+    s_last_px_y = 6;
+    vTaskDelay(pdMS_TO_TICKS(60));
+    xSemaphoreGive(s_mtx);
+}
+
+void hid_mouse_slow(int dx, int dy, int step, int delay_ms)
+{
+    if (!s_mtx) return;
+    if (step < 1) step = 8;
+    if (step > 64) step = 64;
+    if (delay_ms < 4) delay_ms = 4;
+    if (delay_ms > 40) delay_ms = 40;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    while (dx != 0 || dy != 0) {
+        int sx = 0, sy = 0;
+        if (dx > 0) { sx = dx > step ? step : dx; }
+        else if (dx < 0) { sx = dx < -step ? -step : dx; }
+        if (dy > 0) { sy = dy > step ? step : dy; }
+        else if (dy < 0) { sy = dy < -step ? -step : dy; }
+        mouse_send(0, sx, sy, 0);
+        s_last_px_x += sx;
+        s_last_px_y += sy;
+        dx -= sx;
+        dy -= sy;
+        vTaskDelay(pdMS_TO_TICKS(delay_ms));
+    }
+    xSemaphoreGive(s_mtx);
+}
+
+void hid_mouse_press(uint16_t hold_ms)
+{
+    if (!s_mtx) return;
+    if (hold_ms < 100) hold_ms = 100;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    s_buttons |= 0x01;
+    mouse_send(s_buttons, 0, 0, 0);
+    vTaskDelay(pdMS_TO_TICKS(hold_ms));
+    s_buttons &= (uint8_t)~0x01;
+    mouse_send(s_buttons, 0, 0, 0);
+    xSemaphoreGive(s_mtx);
+}
+
 void hid_mouse_click(uint8_t button, int count)
 {
     if (!s_mtx) return;

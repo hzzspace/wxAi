@@ -121,6 +121,7 @@ def merge_bubbles(lines: Sequence[ChatLine], x_tol: int = 28, gap: int = 14) -> 
                     Rect(x, y, right - x, bottom - y),
                     prev.is_self,
                     min(prev.conf, ln.conf),
+                    prev.sender,
                 )
                 continue
         out.append(ln)
@@ -145,6 +146,31 @@ def strip_sender_labels(lines: Sequence[ChatLine]) -> list[ChatLine]:
             and 0 <= (nxt.rect.y - (ln.rect.y + ln.rect.h)) <= 24
             and abs(nxt.rect.x - ln.rect.x) <= 26
         ):
+            continue
+        out.append(ln)
+    return out
+
+
+def attach_sender_labels(lines: Sequence[ChatLine]) -> list[ChatLine]:
+    """把左侧消息上方的「发送者昵称」记到消息上，而不是直接丢掉。
+
+    判定条件与 strip_sender_labels 一致（短、矮、紧贴下一条同侧消息），
+    这样反 @ 时能拿到发送者；误判最多只是昵称不准，不会影响触发与发送。
+    """
+    out: list[ChatLine] = []
+    for i, ln in enumerate(lines):
+        nxt = lines[i + 1] if i + 1 < len(lines) else None
+        if (
+            not ln.is_self
+            and nxt is not None
+            and not nxt.is_self
+            and len(ln.text) <= 16
+            and ln.rect.h <= 26
+            and 0 <= (nxt.rect.y - (ln.rect.y + ln.rect.h)) <= 24
+            and abs(nxt.rect.x - ln.rect.x) <= 26
+        ):
+            if not nxt.sender:
+                nxt.sender = ln.text.strip()
             continue
         out.append(ln)
     return out

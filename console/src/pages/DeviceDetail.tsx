@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { Card, Tag, Space, Button, Tabs, Slider, Empty, message, Divider } from 'antd';
+import PointerCalib from '../components/PointerCalib';
 import {
   ArrowLeftOutlined,
   ReloadOutlined,
@@ -343,6 +344,11 @@ export default function DeviceDetail() {
                   </div>
                 </>
               ),
+            },
+            {
+              key: 'pointer',
+              label: '指针校准（反@/引用）',
+              children: <PointerCalib device={id || 'iphone12'} frameSrc={frameSrc} />,
             },
             {
               key: 'logs',

@@ -174,6 +174,16 @@ static void handle(cJSON *root)
     } else if (strcmp(cmd, "move_rel") == 0) {
         hid_mouse_rel(jint(root, "dx", 0), jint(root, "dy", 0));
         ack_ok();
+    } else if (strcmp(cmd, "home") == 0) {
+        hid_mouse_home();
+        ack_ok();
+    } else if (strcmp(cmd, "move_slow") == 0) {
+        hid_mouse_slow(jint(root, "dx", 0), jint(root, "dy", 0),
+                       jint(root, "step", 8), jint(root, "delay", 12));
+        ack_ok();
+    } else if (strcmp(cmd, "press") == 0) {
+        hid_mouse_press((uint16_t)jint(root, "hold", 800));
+        ack_ok();
     } else if (strcmp(cmd, "click") == 0) {
         hid_mouse_click(hid_mouse_button_bit(jstr(root, "button", "left")), jint(root, "count", 1));
         ack_ok();

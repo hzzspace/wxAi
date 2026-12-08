@@ -1,0 +1,195 @@
+import { useEffect, useRef, useState } from 'react';
+import type { MouseEvent as ReactMouseEvent } from 'react';
+import { Button, Card, Empty, Input, InputNumber, message, Space, Table, Tag } from 'antd';
+import {
+  AimOutlined,
+  ArrowDownOutlined,
+  ArrowLeftOutlined,
+  ArrowRightOutlined,
+  ArrowUpOutlined,
+  ReloadOutlined,
+  SaveOutlined,
+} from '@ant-design/icons';
+
+const API = '/api/v1';
+
+type Anchor = { name: string; px: number; py: number; dx: number; dy: number };
+
+export default function PointerCalib({ device, frameSrc }: { device: string; frameSrc: string }) {
+  const [anchors, setAnchors] = useState<Anchor[]>([]);
+  const [dx, setDx] = useState(0);
+  const [dy, setDy] = useState(0);
+  const [step, setStep] = useState(8);
+  const [name, setName] = useState('chatInput');
+  const [px, setPx] = useState(0);
+  const [py, setPy] = useState(0);
+  const [online, setOnline] = useState<boolean | null>(null);
+  const [busy, setBusy] = useState(false);
+  const imgRef = useRef<HTMLImageElement>(null);
+
+  const load = () =>
+    Promise.all([
+      fetch(`${API}/ios/${device}/calib`).then((r) => r.json()).then((j) => setAnchors(j.data?.anchors || [])),
+      fetch(`${API}/ios/${device}/pointer/state`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+        .then((r) => (r.ok ? r.json() : Promise.reject(r.status)))
+        .then((j) => {
+          setOnline(true);
+          setDx(j.data?.dx ?? 0);
+          setDy(j.data?.dy ?? 0);
+        })
+        .catch(() => setOnline(false)),
+    ]).catch(() => undefined);
+
+  useEffect(() => {
+    load();
+    const t = setInterval(load, 4000);
+    return () => clearInterval(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [device]);
+
+  const post = async (action: string, body: any = {}) => {
+    setBusy(true);
+    try {
+      const r = await fetch(`${API}/ios/${device}/pointer/${action}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.detail || j.error || `HTTP ${r.status}`);
+      if (j.data && typeof j.data.dx === 'number') {
+        setDx(j.data.dx);
+        setDy(j.data.dy);
+      }
+      return j.data;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const nudge = (sx: number, sy: number) =>
+    post('nudge', { dx: sx * step, dy: sy * step }).catch((e) => message.error(String(e.message || e)));
+
+  const home = () => post('home').then(() => message.success('已归位到左上角')).catch((e) => message.error(String(e.message || e)));
+
+  const clickTest = () => post('click').catch((e) => message.error(String(e.message || e)));
+
+  const record = async () => {
+    if (!name.trim()) {
+      message.warning('先给这个点起个名字');
+      return;
+    }
+    const next = [...anchors.filter((a) => a.name !== name.trim()), { name: name.trim(), px, py, dx, dy }];
+    const r = await fetch(`${API}/ios/${device}/calib`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ width: imgRef.current?.naturalWidth || 0, height: imgRef.current?.naturalHeight || 0, anchors: next }),
+    });
+    if (r.ok) {
+      setAnchors(next);
+      message.success(`已记录 ${name}：(${px},${py}) → (${dx},${dy})`);
+    } else {
+      message.error('保存失败');
+    }
+  };
+
+  const tapAnchor = (a: Anchor) =>
+    post('tap_counts', { dx: a.dx, dy: a.dy }).then(() => message.success(`已点按 ${a.name}`)).catch((e) => message.error(String(e.message || e)));
+
+  const remove = async (n: string) => {
+    const r = await fetch(`${API}/ios/${device}/calib/anchor/${encodeURIComponent(n)}`, { method: 'DELETE' });
+    if (r.ok) {
+      setAnchors((xs) => xs.filter((x) => x.name !== n));
+      message.success('已删除');
+    }
+  };
+
+  const pick = (e: ReactMouseEvent<HTMLImageElement>) => {
+    const img = imgRef.current;
+    if (!img) return;
+    const r = img.getBoundingClientRect();
+    const nx = (e.clientX - r.left) / r.width;
+    const ny = (e.clientY - r.top) / r.height;
+    setPx(Math.round(nx * img.naturalWidth));
+    setPy(Math.round(ny * img.naturalHeight));
+  };
+
+  return (
+    <div style={{ display: 'grid', gridTemplateColumns: 'minmax(260px, 340px) minmax(320px, 1fr)', gap: 16 }}>
+      <Card size="small" title="预览（点选目标像素）" style={{ borderRadius: 10 }}>
+        {frameSrc ? (
+          <img ref={imgRef} src={frameSrc} onClick={pick} style={{ width: '100%', borderRadius: 8, cursor: 'crosshair' }} alt="preview" />
+        ) : (
+          <Empty description="无画面" />
+        )}
+        <div className="text-sub" style={{ marginTop: 8 }}>
+          目标像素：<b>({px}, {py})</b>
+          <Button size="small" type="link" icon={<AimOutlined />} onClick={() => { setPx(0); setPy(0); }}>
+            清除
+          </Button>
+        </div>
+      </Card>
+
+      <div>
+        <Card size="small" title="指针（相对鼠标，先归位再挪）" style={{ borderRadius: 10, marginBottom: 12 }}>
+          <Space wrap style={{ marginBottom: 10 }}>
+            <Tag color={online ? 'green' : 'red'}>{online ? 'ESP32 控制口在线' : '控制口离线（agent 未运行或非串口）'}</Tag>
+            <span className="text-sub">当前计数：({dx}, {dy})</span>
+            <Button size="small" icon={<ReloadOutlined />} onClick={load}>刷新</Button>
+          </Space>
+          <Space wrap style={{ marginBottom: 12 }}>
+            <Button onClick={home} disabled={busy}>归位（左上角）</Button>
+            <Button onClick={clickTest} disabled={busy}>单击测试</Button>
+            <span className="text-sub">步长</span>
+            <InputNumber min={1} max={64} value={step} onChange={(v) => setStep(Number(v) || 8)} style={{ width: 70 }} />
+          </Space>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 56px)', gap: 8, justifyContent: 'start' }}>
+            <span />
+            <Button icon={<ArrowUpOutlined />} onClick={() => nudge(0, -1)} disabled={busy} />
+            <span />
+            <Button icon={<ArrowLeftOutlined />} onClick={() => nudge(-1, 0)} disabled={busy} />
+            <span />
+            <Button icon={<ArrowRightOutlined />} onClick={() => nudge(1, 0)} disabled={busy} />
+            <span />
+            <Button icon={<ArrowDownOutlined />} onClick={() => nudge(0, 1)} disabled={busy} />
+            <span />
+          </div>
+          <div className="text-sub" style={{ marginTop: 8 }}>
+            看着 iPhone 屏幕，把指针挪到左侧点选的那个像素上，再点「记录锚点」。
+          </div>
+        </Card>
+
+        <Card size="small" title="记录锚点" style={{ borderRadius: 10, marginBottom: 12 }}>
+          <Space wrap>
+            <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="名称" style={{ width: 180 }} />
+            <Button type="primary" icon={<SaveOutlined />} onClick={record} disabled={busy || (!px && !py)}>记录锚点</Button>
+            <span className="text-sub">建议：chatInput / mentionSearch / mentionFirst / chatBack / listItem</span>
+          </Space>
+        </Card>
+
+        <Card size="small" title={`已记录（${anchors.length}）`} style={{ borderRadius: 10 }}>
+          <Table
+            size="small"
+            rowKey="name"
+            pagination={false}
+            dataSource={anchors}
+            columns={[
+              { title: '名称', dataIndex: 'name' },
+              { title: '像素', render: (_, a) => `(${a.px},${a.py})` },
+              { title: '计数', render: (_, a) => `(${a.dx},${a.dy})` },
+              {
+                title: '操作',
+                render: (_, a) => (
+                  <Space>
+                    <Button size="small" onClick={() => tapAnchor(a)} disabled={busy}>点按</Button>
+                    <Button size="small" danger onClick={() => remove(a.name)}>删除</Button>
+                  </Space>
+                ),
+              },
+            ]}
+          />
+        </Card>
+      </div>
+    </div>
+  );
+}

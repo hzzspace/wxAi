@@ -188,7 +188,7 @@ class Pipeline:
                 (t for t in (getattr(self.cfg, "trigger_keywords", []) or []) if t and t in question), ""
             )
             qitem = self.events.enqueue(
-                group, group_id or group, "", question, matched,
+                group, group_id or group, str(getattr(line, "sender", "") or ""), question, matched,
                 dedupe_key=dedupe_key, seen_at=seen_at,
             )
             qid = (qitem or {}).get("id", "")
@@ -241,10 +241,15 @@ class Pipeline:
 
         self.consecutive_aborts = 0
         self.stats.answered += 1
-        mark("done", reply=str(answer.get("text") or ""))
+        actual = str((sent or {}).get("text") or answer.get("text") or "")
+        if self.events:
+            self.events.bump("aiReply")
+            if str((sent or {}).get("via") or "") in ("at", "quote"):
+                self.events.bump("reverseAtSender")
+        mark("done", reply=actual)
         if self.events:
             self.events.reply_sent(group, question, answer, trace_id)
-        return {"ok": True, "decision": "answer", "answer": answer, "sent": sent, "traceId": trace_id}
+        return {"ok": True, "decision": "answer", "answer": answer, "sent": sent, "text": actual, "traceId": trace_id}
 
     def handle_quick(
         self,
@@ -261,7 +266,7 @@ class Pipeline:
         qid = ""
         if self.events:
             qitem = self.events.enqueue(
-                spec.name, spec.id, "", line.text, qr.match,
+                spec.name, spec.id, str(getattr(line, "sender", "") or ""), line.text, qr.match,
                 dedupe_key=dedupe_key, seen_at=seen_at,
             )
             qid = (qitem or {}).get("id", "")
@@ -296,9 +301,13 @@ class Pipeline:
 
         self.consecutive_aborts = 0
         self.stats.answered += 1
+        actual = str((sent or {}).get("text") or text)
         if qid and self.events:
-            self.events.set_status(qid, "done", reply=text)
+            self.events.set_status(qid, "done", reply=actual)
         if self.events:
+            self.events.bump("quickReplies")
+            if str((sent or {}).get("via") or "") in ("at", "quote"):
+                self.events.bump("reverseAtSender")
             self.events.reply_sent(spec.name, line.text, answer, trace_id)
         return {"ok": True, "decision": "answer", "quick": True, "answer": answer, "sent": sent, "traceId": trace_id}
 
