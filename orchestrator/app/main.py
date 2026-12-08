@@ -10,6 +10,9 @@ import asyncio
 import base64
 import json
 import os
+import socket
+import subprocess
+import sys
 import time
 import uuid
 from collections import deque
@@ -18,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from pydantic import BaseModel
@@ -133,6 +136,13 @@ IOS_TOKEN = os.environ.get("WXAI_IOS_TOKEN", "wxai-local")
 IOS_LATEST: dict[str, Any] = {}
 IOS_FRAME_CONNECTED = False
 IOS_KEYBOARD: set[WebSocket] = set()
+
+ROOT = Path(__file__).resolve().parents[2]
+AGENT_DIR = ROOT / "agent-pc"
+RUNTIME = ROOT / "runtime"
+RUNTIME.mkdir(parents=True, exist_ok=True)
+IOS_PROFILE = AGENT_DIR / "profiles" / "ios_iphone12_app.json"
+CONTROL_PIDS: dict[str, int] = {}
 
 # 流程节点（与前端 workflowData.ts 对齐）
 WF_NODES = [
@@ -460,6 +470,7 @@ async def agent_heartbeat(body: dict):
             a["status"] = "online" if online else "offline"
             a["lastSeen"] = now_iso()
             a["dryRun"] = bool(body.get("dryRun", True))
+            a["adapter"] = body.get("adapter") or a.get("adapter") or "pc"
     for d in DEVICES:
         if d.get("account") == account and "device" in body:
             d["online"] = bool(body.get("device"))
@@ -605,6 +616,175 @@ async def ios_keyboard_ws(ws: WebSocket):
         pass
     finally:
         IOS_KEYBOARD.discard(ws)
+
+
+def _is_local(request: Request) -> None:
+    host = request.client.host if request.client else ""
+    if host not in ("127.0.0.1", "::1"):
+        raise HTTPException(403, "localhost only")
+
+
+def _port_open(port: int, host: str = "127.0.0.1", timeout: float = 0.4) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _pid_alive(pid: int | None) -> bool:
+    if not pid:
+        return False
+    try:
+        out = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        return str(pid) in (out.stdout or "")
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _spawn(name: str, args: list[str], cwd: Path, log: Path) -> int:
+    if _pid_alive(CONTROL_PIDS.get(name)):
+        return CONTROL_PIDS[name]
+    flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with open(log, "ab", buffering=0) as fh:
+        proc = subprocess.Popen(
+            args,
+            cwd=str(cwd),
+            stdout=fh,
+            stderr=subprocess.STDOUT,
+            creationflags=flags,
+        )
+    CONTROL_PIDS[name] = proc.pid
+    return proc.pid
+
+
+def _stop(name: str) -> bool:
+    pid = CONTROL_PIDS.pop(name, None)
+    if not pid:
+        return False
+    subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
+    return True
+
+
+def _seen_age(value: str | None) -> float | None:
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value)
+        return max(0.0, (datetime.now(timezone.utc) - dt.astimezone(timezone.utc)).total_seconds())
+    except ValueError:
+        return None
+
+
+class ControlStart(BaseModel):
+    device: str = "ios_app"
+
+
+@app.get("/api/v1/control/status")
+async def control_status(request: Request):
+    _is_local(request)
+    acc = ACCOUNTS[0]
+    age = _seen_age(acc.get("lastSeen"))
+    meta = IOS_LATEST.get("meta") or {}
+    return {
+        "code": 0,
+        "data": {
+            "services": {
+                "orchestrator": True,
+                "kb": _port_open(8100),
+                "stream": _port_open(1935),
+                "console": _port_open(5173),
+            },
+            "agent": {
+                "online": age is not None and age < 90,
+                "age": round(age, 1) if age is not None else None,
+                "device": acc.get("adapter") or "pc",
+                "dryRun": acc.get("dryRun", True),
+                "pid": CONTROL_PIDS.get("ios_agent"),
+            },
+            "ios": {
+                "frameConnected": IOS_FRAME_CONNECTED,
+                "keyboardClients": len(IOS_KEYBOARD),
+                "seq": meta.get("seq"),
+                "width": meta.get("width"),
+                "height": meta.get("height"),
+                "age": round(time.time() - IOS_LATEST["receivedAt"], 2) if IOS_LATEST else None,
+            },
+            "pids": dict(CONTROL_PIDS),
+        },
+    }
+
+
+@app.post("/api/v1/control/ios/start")
+async def control_ios_start(request: Request, body: ControlStart | None = None):
+    _is_local(request)
+    device = (body.device if body else "ios_app") or "ios_app"
+    args = [
+        sys.executable,
+        "-m",
+        "agent.main",
+        "--config",
+        "config.json",
+        "run",
+        "--device",
+        device,
+    ]
+    pid = _spawn("ios_agent", args, AGENT_DIR, RUNTIME / "ios-agent.log")
+    return {"code": 0, "data": {"pid": pid, "device": device}}
+
+
+@app.post("/api/v1/control/ios/stop")
+async def control_ios_stop(request: Request):
+    _is_local(request)
+    return {"code": 0, "data": {"stopped": _stop("ios_agent")}}
+
+
+@app.post("/api/v1/control/stream/start")
+async def control_stream_start(request: Request):
+    _is_local(request)
+    if _port_open(1935):
+        return {"code": 0, "data": {"already": True}}
+    exe = ROOT / "tools" / "mediamtx" / "mediamtx.exe"
+    if not exe.exists():
+        raise HTTPException(404, "MediaMTX not installed")
+    pid = _spawn("stream", [str(exe)], exe.parent, RUNTIME / "mediamtx.log")
+    return {"code": 0, "data": {"pid": pid}}
+
+
+@app.post("/api/v1/control/stream/stop")
+async def control_stream_stop(request: Request):
+    _is_local(request)
+    return {"code": 0, "data": {"stopped": _stop("stream")}}
+
+
+@app.get("/api/v1/ios/profile")
+async def ios_profile_get():
+    if not IOS_PROFILE.exists():
+        return {"code": 0, "data": {}}
+    return {"code": 0, "data": json.loads(IOS_PROFILE.read_text("utf-8"))}
+
+
+@app.put("/api/v1/ios/profile")
+async def ios_profile_put(request: Request):
+    _is_local(request)
+    data = await request.json()
+    for key in ("title", "chat", "input"):
+        rect = data.get(key) or {}
+        for k in ("x", "y", "w", "h"):
+            v = float(rect.get(k, -1))
+            if v < 0 or v > 1:
+                raise HTTPException(400, f"{key}.{k} must be 0..1")
+    IOS_PROFILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = IOS_PROFILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
+    tmp.replace(IOS_PROFILE)
+    return {"code": 0, "data": data}
 
 
 @app.websocket("/ws")

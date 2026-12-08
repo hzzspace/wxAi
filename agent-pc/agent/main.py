@@ -226,7 +226,7 @@ def cmd_mock(cfg: AgentConfig, brain_url: str, questions: list[str]) -> int:
 def cmd_run(cfg: AgentConfig, once: bool) -> int:
     pipeline, link = build_real(cfg)
     if pipeline.events:
-        pipeline.events.heartbeat(online=True, device=link.physical, dryRun=cfg.dry_run)
+        pipeline.events.heartbeat(online=True, device=link.physical, adapter=cfg.device, dryRun=cfg.dry_run)
     if not cfg.dry_run and pipeline.brain.health().get("engine") != "ready":
         raise SafetyAbort("Brain 未就绪，拒绝进入可发送状态")
     groups = pipeline.registry.enabled

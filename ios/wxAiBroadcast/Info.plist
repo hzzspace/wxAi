@@ -17,9 +17,9 @@
     <key>CFBundlePackageType</key>
     <string>XPC!</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>0.2.0</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>2</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>连接局域网内的 wxAi PC 服务，发送屏幕帧。不会写入相册或本地文件。</string>
     <key>NSAppTransportSecurity</key>

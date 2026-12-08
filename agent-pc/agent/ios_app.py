@@ -86,6 +86,20 @@ class IosSession:
         self._title = ""
         self._title_at = 0.0
         self._title_seq = -1
+        self._profile_mtime = self._mtime()
+
+    def _mtime(self) -> float:
+        try:
+            return Path(self.cfg.ios_profile).stat().st_mtime
+        except OSError:
+            return 0.0
+
+    def _reload_profile(self) -> None:
+        mtime = self._mtime()
+        if mtime and mtime != self._profile_mtime:
+            self._profile_mtime = mtime
+            self.profile = IosProfile.load(self.cfg.ios_profile)
+            log.info("iPhone 校准 profile 已热加载")
 
     # ------------------------------------------------------------------ 网络
     def _get(self, path: str, timeout: float = 2.0) -> bytes:
@@ -138,6 +152,7 @@ class IosSession:
 
     def title_text(self, frame: Frame | None = None) -> str:
         frame = frame or self.frame()
+        self._reload_profile()
         now = time.time()
         if self._title and self._title_seq == self._last_seq and now - self._title_at < self.profile.title_ttl:
             return self._title
@@ -153,6 +168,7 @@ class IosSession:
 
     def read_lines(self, frame: Frame | None = None) -> list[ChatLine]:
         frame = frame or self.frame()
+        self._reload_profile()
         # 帧序号没变：不重复 OCR
         if self._last_seq >= 0 and getattr(self, "_last_read_seq", -1) == self._last_seq:
             return []

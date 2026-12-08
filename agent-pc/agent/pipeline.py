@@ -299,6 +299,7 @@ class Pipeline:
             self.events.heartbeat(
                 device=bool(getattr(link, "physical", False)),
                 dryRun=bool(getattr(self.cfg, "dry_run", True)),
+                adapter=getattr(self.cfg, "device", "pc"),
             )
         self.session.activate()
         frame = self.session.frame()

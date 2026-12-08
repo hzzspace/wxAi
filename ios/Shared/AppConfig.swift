@@ -12,8 +12,20 @@ enum SharedConfig {
     static let framePath = "/ws/ios/frame"
     static let keyboardPath = "/ws/ios/keyboard"
 
+    /// 只在真正拿到 App Group 容器时才用共享 UserDefaults。
+    /// 免费 Apple ID 常常没有 App Group 权限；此时退回 .standard，
+    /// 扩展仍会使用下面 registerDefaults 里的默认值（PC IP/端口/token 正确即可用）。
+    private static let groupDefaults: UserDefaults? = {
+        guard FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroup) != nil else {
+            return nil
+        }
+        return UserDefaults(suiteName: appGroup)
+    }()
+
+    static var appGroupAvailable: Bool { groupDefaults != nil }
+
     static var defaults: UserDefaults {
-        UserDefaults(suiteName: appGroup) ?? .standard
+        groupDefaults ?? .standard
     }
 
     static func registerDefaults() {

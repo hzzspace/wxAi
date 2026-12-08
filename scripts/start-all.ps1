@@ -12,7 +12,9 @@ param(
     [switch]$WithAgent,
     [switch]$Live,
     [switch]$Stop,
-    [switch]$Status
+    [switch]$Status,
+    [ValidateSet("pc", "ios_app")]
+    [string]$Device = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -109,6 +111,7 @@ foreach ($s in $services) {
 }
 
 if ($WithAgent) {
+    if ($Device) { $env:WXAI_DEVICE = $Device }
     $cfg = Join-Path $root "agent-pc\config.json"
     $args = @("-m", "agent.main", "--config", "config.json", "run")
     if ($Live) { $args += "--live" }

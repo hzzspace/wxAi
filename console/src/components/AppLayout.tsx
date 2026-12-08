@@ -8,6 +8,7 @@ import {
   PartitionOutlined,
   AimOutlined,
   ApiOutlined,
+  MobileOutlined,
   SafetyCertificateOutlined,
   SettingOutlined,
   SunOutlined,
@@ -31,6 +32,7 @@ const items = [
   { key: '/workflow', icon: <PartitionOutlined />, label: '流程管理' },
   { key: '/calibration', icon: <AimOutlined />, label: '校准中心' },
   { key: '/devices', icon: <ApiOutlined />, label: '设备管理' },
+  { key: '/ios', icon: <MobileOutlined />, label: 'iPhone 桥接' },
   { key: '/risk', icon: <SafetyCertificateOutlined />, label: '风控看板' },
   { key: '/settings', icon: <SettingOutlined />, label: '系统设置' },
 ];

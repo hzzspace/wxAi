@@ -6,6 +6,7 @@ import Groups from './pages/Groups';
 import Workflow from './pages/Workflow';
 import Calibration from './pages/Calibration';
 import Devices from './pages/Devices';
+import IosBridge from './pages/IosBridge';
 import Risk from './pages/Risk';
 import Settings from './pages/Settings';
 
@@ -20,6 +21,7 @@ export default function App() {
         <Route path="/workflow" element={<Workflow />} />
         <Route path="/calibration" element={<Calibration />} />
         <Route path="/devices" element={<Devices />} />
+        <Route path="/ios" element={<IosBridge />} />
         <Route path="/risk" element={<Risk />} />
         <Route path="/settings" element={<Settings />} />
         <Route path="*" element={<Navigate to="/dashboard" replace />} />
