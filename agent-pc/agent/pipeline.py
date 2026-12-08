@@ -14,6 +14,7 @@ import logging
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from typing import Any
 
 from .api import ApiError, BrainClient, EventClient
 from .capture import CaptureError
@@ -22,7 +23,7 @@ from .config import AgentConfig
 from .esp32 import Esp32Link, LinkError
 from .groups import GroupSpec, QuickReply, Registry
 from .ocr import ChatLine
-from .wechat import Layout, SafetyAbort, WindowSession
+from .errors import SafetyAbort
 
 log = logging.getLogger("wxai.pipeline")
 
@@ -71,7 +72,7 @@ class Stats:
 @dataclass
 class Pipeline:
     cfg: AgentConfig
-    session: WindowSession
+    session: Any
     brain: BrainClient
     events: EventClient | None = None
     registry: Registry = field(default_factory=lambda: Registry(strict=True))
@@ -85,28 +86,7 @@ class Pipeline:
         self.bucket = TokenBucket(self.cfg.per_minute)
         self._groups_mtime = self._groups_file_mtime()
         self._cfg_mtime = self._config_file_mtime()
-        self._layout_mtime = self._layout_file_mtime()
         self._self_seeded = False
-
-    def _layout_file_mtime(self) -> float:
-        try:
-            from pathlib import Path
-
-            return Path("calibration.json").stat().st_mtime
-        except OSError:
-            return 0.0
-
-    def _reload_layout_if_changed(self) -> None:
-        mtime = self._layout_file_mtime()
-        if not mtime or mtime == self._layout_mtime:
-            return
-        self._layout_mtime = mtime
-        new = Layout.load("calibration.json")
-        self.session.layout = new
-        if hasattr(self.session, "_reader"):
-            self.session._reader.layout = new
-            self.session._reader.invalidate()
-        log.info("校准布局已热加载（calibration.json）")
 
     def _config_file_mtime(self) -> float:
         try:
@@ -301,11 +281,19 @@ class Pipeline:
         if self.stats.polls % 20 == 1:
             self._reload_groups_if_changed()
             self._reload_config_if_changed()
-            self._reload_layout_if_changed()
         if self.events and self.stats.polls % 100 == 1:
             link = getattr(self.session, "link", None)
+            esp32 = bool(getattr(link, "physical", False))
+            ble = None
+            if esp32:
+                try:
+                    ble = bool((link.status() or {}).get("mounted"))
+                except Exception:  # noqa: BLE001
+                    ble = None
             self.events.heartbeat(
-                device=bool(getattr(link, "physical", False)),
+                device=esp32,
+                esp32=esp32,
+                ble=ble,
                 dryRun=bool(getattr(self.cfg, "dry_run", True)),
                 adapter=getattr(self.cfg, "device", "pc"),
             )

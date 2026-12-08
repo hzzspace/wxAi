@@ -139,6 +139,24 @@ IOS_LATEST: dict[str, Any] = {}
 IOS_FRAME_CONNECTED = False
 IOS_KEYBOARD: set[WebSocket] = set()
 
+# 多 iPhone：按 device 名分槽保存帧/状态/键盘客户端
+IOS_DEVICES: dict[str, dict[str, Any]] = {}
+
+
+def _ios_slot(device: str) -> dict[str, Any]:
+    slot = IOS_DEVICES.get(device)
+    if slot is None:
+        slot = {
+            "device": device,
+            "jpeg": b"",
+            "meta": {},
+            "receivedAt": 0.0,
+            "frameConnected": False,
+            "keyboards": set(),
+        }
+        IOS_DEVICES[device] = slot
+    return slot
+
 ROOT = Path(__file__).resolve().parents[2]
 AGENT_DIR = ROOT / "agent-pc"
 RUNTIME = ROOT / "runtime"
@@ -203,12 +221,13 @@ class Hub:
 
 hub = Hub()
 
-def make_log(level: str, node: str, msg: str, account: str = "胡了") -> dict:
+def make_log(level: str, node: str, msg: str, account: str = "胡了", device: str = "") -> dict:
     log = {
         "id": f"log_{uuid.uuid4().hex[:12]}",
         "ts": int(time.time() * 1000),
         "level": level,
         "account": account,
+        "device": device,
         "node": node,
         "msg": msg,
         "traceId": uuid.uuid4().hex[:8],
@@ -422,10 +441,31 @@ async def get_run(run_id: str):
 # ----------------------------------------------------------------------------
 
 @app.get("/api/v1/logs")
-async def list_logs(limit: int = 200):
-    items = list(LOGS)[-limit:]
+async def list_logs(limit: int = 200, device: str = "", level: str = ""):
+    items = list(LOGS)
+    if device:
+        items = [x for x in items if x.get("device") == device or x.get("account") == device]
+    if level:
+        items = [x for x in items if x.get("level") == level]
+    items = items[-limit:]
     items.reverse()
     return {"code": 0, "data": items, "next": None, "limit": limit}
+
+
+@app.get("/api/v1/logs/stats")
+async def log_stats():
+    items = list(LOGS)
+    by_level: dict[str, int] = {}
+    by_device: dict[str, int] = {}
+    for x in items:
+        by_level[x.get("level", "INFO")] = by_level.get(x.get("level", "INFO"), 0) + 1
+        d = x.get("device") or x.get("account") or "unknown"
+        by_device[d] = by_device.get(d, 0) + 1
+    recent = [x for x in items if x.get("level") in ("ERROR", "CRITICAL")][-20:]
+    return {
+        "code": 0,
+        "data": {"total": len(items), "byLevel": by_level, "byDevice": by_device, "recentErrors": recent},
+    }
 
 
 @app.get("/api/v1/metrics/overview")
@@ -473,6 +513,9 @@ async def agent_heartbeat(body: dict):
             a["lastSeen"] = now_iso()
             a["dryRun"] = bool(body.get("dryRun", True))
             a["adapter"] = body.get("adapter") or a.get("adapter") or "pc"
+            a["esp32"] = bool(body.get("esp32", a.get("esp32", False)))
+            if "ble" in body:
+                a["ble"] = body.get("ble")
     for d in DEVICES:
         if d.get("account") == account and "device" in body:
             d["online"] = bool(body.get("device"))
@@ -488,6 +531,7 @@ class AgentEvent(BaseModel):
     node: str = "执行"
     msg: str = ""
     account: str | None = None
+    device: str | None = None
     traceId: str | None = None
     group: str | None = None
     tier: str | None = None
@@ -496,7 +540,7 @@ class AgentEvent(BaseModel):
 
 @app.post("/api/v1/agent/event")
 async def agent_event(body: AgentEvent):
-    log = make_log(body.level.upper(), body.node, body.msg, body.account or "胡了")
+    log = make_log(body.level.upper(), body.node, body.msg, body.account or "胡了", body.device or "")
     if body.traceId:
         log["traceId"] = body.traceId
     if body.group:
@@ -521,6 +565,8 @@ async def ios_frame_ws(ws: WebSocket):
         await ws.close(code=1008)
         return
     device = ws.query_params.get("device", "iphone")
+    slot = _ios_slot(device)
+    slot["frameConnected"] = True
     IOS_FRAME_CONNECTED = True
     try:
         while True:
@@ -545,6 +591,9 @@ async def ios_frame_ws(ws: WebSocket):
             IOS_LATEST.update(
                 {"device": device, "jpeg": jpeg, "meta": meta, "receivedAt": time.time()}
             )
+            slot["jpeg"] = jpeg
+            slot["meta"] = meta
+            slot["receivedAt"] = time.time()
             await hub.broadcast(
                 "ios",
                 {"device": device, **meta, "bytes": len(jpeg), "receivedAt": IOS_LATEST["receivedAt"]},
@@ -553,6 +602,7 @@ async def ios_frame_ws(ws: WebSocket):
         pass
     finally:
         IOS_FRAME_CONNECTED = False
+        slot["frameConnected"] = False
 
 
 @app.get("/api/v1/ios/status")
@@ -609,6 +659,9 @@ async def ios_keyboard_ws(ws: WebSocket):
     if ws.query_params.get("token", "") != IOS_TOKEN:
         await ws.close(code=1008)
         return
+    device = ws.query_params.get("device", "iphone")
+    slot = _ios_slot(device)
+    slot["keyboards"].add(ws)
     IOS_KEYBOARD.add(ws)
     try:
         await ws.send_text(json.dumps({"type": "hello"}, ensure_ascii=False))
@@ -617,7 +670,80 @@ async def ios_keyboard_ws(ws: WebSocket):
     except WebSocketDisconnect:
         pass
     finally:
+        slot["keyboards"].discard(ws)
         IOS_KEYBOARD.discard(ws)
+
+
+# ----------------------------------------------------------------------------
+# 多 iPhone 设备（按 device 名分槽）
+# ----------------------------------------------------------------------------
+
+def _slot_summary(device: str, slot: dict[str, Any]) -> dict[str, Any]:
+    meta = slot.get("meta") or {}
+    now = time.time()
+    age = round(now - slot["receivedAt"], 2) if slot.get("receivedAt") else None
+    return {
+        "id": device,
+        "frameConnected": bool(slot.get("frameConnected")),
+        "keyboardClients": len(slot.get("keyboards") or []),
+        "seq": meta.get("seq"),
+        "width": meta.get("width"),
+        "height": meta.get("height"),
+        "age": age,
+        "lastSeen": slot.get("receivedAt") or None,
+    }
+
+
+@app.get("/api/v1/ios/devices")
+async def ios_devices_list():
+    return {"code": 0, "data": [_slot_summary(d, s) for d, s in IOS_DEVICES.items()]}
+
+
+@app.get("/api/v1/ios/{device}/status")
+async def ios_device_status(device: str):
+    slot = IOS_DEVICES.get(device)
+    if not slot:
+        return {"code": 0, "data": {"id": device, "frameConnected": False, "keyboardClients": 0, "age": None}}
+    return {"code": 0, "data": _slot_summary(device, slot)}
+
+
+@app.get("/api/v1/ios/{device}/frame.jpg")
+async def ios_device_frame(device: str):
+    slot = IOS_DEVICES.get(device)
+    jpeg = slot.get("jpeg") if slot else None
+    if not jpeg:
+        raise HTTPException(404, "no frame")
+    return Response(content=jpeg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/v1/ios/{device}/keyboard")
+async def ios_device_keyboard(device: str, body: KeyboardSend):
+    slot = IOS_DEVICES.get(device)
+    targets = list(slot["keyboards"]) if slot else []
+    payload = json.dumps({"type": "insert", "text": body.text}, ensure_ascii=False)
+    sent = 0
+    dead = []
+    for ws in targets:
+        try:
+            await ws.send_text(payload)
+            sent += 1
+        except Exception:  # noqa: BLE001
+            dead.append(ws)
+    if slot:
+        for ws in dead:
+            slot["keyboards"].discard(ws)
+    return {"code": 0, "data": {"sent": sent}}
+
+
+@app.post("/api/v1/ios/{device}/autofit")
+async def ios_device_autofit(device: str):
+    slot = IOS_DEVICES.get(device)
+    result = insp.autofit_from_frame(slot.get("jpeg") if slot else None)
+    if result.get("profile"):
+        _write_profile(result["profile"])
+    insp.save_features(result["features"])
+    make_log("INFO", "校准", f"[{device}] 自动适配完成", device=device)
+    return {"code": 0, "data": result}
 
 
 def _is_local(request: Request) -> None:
@@ -719,6 +845,10 @@ async def control_status(request: Request):
                 "width": meta.get("width"),
                 "height": meta.get("height"),
                 "age": round(time.time() - IOS_LATEST["receivedAt"], 2) if IOS_LATEST else None,
+            },
+            "esp32": {
+                "connected": bool(acc.get("esp32")),
+                "ble": acc.get("ble"),
             },
             "pids": dict(CONTROL_PIDS),
         },

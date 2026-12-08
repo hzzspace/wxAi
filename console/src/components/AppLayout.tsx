@@ -5,11 +5,9 @@ import {
   DashboardOutlined,
   FileTextOutlined,
   TeamOutlined,
-  PartitionOutlined,
-  AimOutlined,
-  ApiOutlined,
   MobileOutlined,
-  SafetyCertificateOutlined,
+  ThunderboltOutlined,
+  BarChartOutlined,
   SettingOutlined,
   SunOutlined,
   MoonOutlined,
@@ -18,7 +16,6 @@ import {
   MenuFoldOutlined,
   MenuUnfoldOutlined,
   ThunderboltFilled,
-  ThunderboltOutlined,
 } from '@ant-design/icons';
 import { useUI } from '../store';
 
@@ -27,15 +24,12 @@ const API = 'http://127.0.0.1:8000/api/v1';
 const BRAIN = 'http://127.0.0.1:8100';
 
 const items = [
-  { key: '/dashboard', icon: <DashboardOutlined />, label: '概览' },
-  { key: '/logs', icon: <FileTextOutlined />, label: '实时日志' },
-  { key: '/groups', icon: <TeamOutlined />, label: '监听群组' },
-  { key: '/workflow', icon: <PartitionOutlined />, label: '流程管理' },
-  { key: '/calibration', icon: <AimOutlined />, label: '校准中心' },
-  { key: '/devices', icon: <ApiOutlined />, label: '设备管理' },
-  { key: '/ios', icon: <MobileOutlined />, label: 'iPhone 桥接' },
+  { key: '/overview', icon: <DashboardOutlined />, label: '总览' },
+  { key: '/devices', icon: <MobileOutlined />, label: '设备' },
   { key: '/inspect', icon: <ThunderboltOutlined />, label: '巡检队列' },
-  { key: '/risk', icon: <SafetyCertificateOutlined />, label: '风控看板' },
+  { key: '/groups', icon: <TeamOutlined />, label: '监听群组' },
+  { key: '/logs/board', icon: <BarChartOutlined />, label: '日志看板' },
+  { key: '/logs', icon: <FileTextOutlined />, label: '实时日志' },
   { key: '/settings', icon: <SettingOutlined />, label: '系统设置' },
 ];
 
@@ -90,17 +84,11 @@ export default function AppLayout() {
   }, []);
 
   const errors = logs.filter((l) => l.level === 'ERROR' || l.level === 'WARN').length;
+  const selected = loc.pathname.startsWith('/devices') ? '/devices' : loc.pathname;
 
   return (
     <Layout style={{ height: '100vh' }}>
-      <Sider
-        width={200}
-        collapsedWidth={64}
-        collapsible
-        collapsed={collapsed}
-        trigger={null}
-        className="app-sider"
-      >
+      <Sider width={200} collapsedWidth={64} collapsible collapsed={collapsed} trigger={null} className="app-sider">
         <div className="app-logo">
           <div className="app-logo-mark">
             <ThunderboltFilled />
@@ -109,7 +97,7 @@ export default function AppLayout() {
         </div>
         <Menu
           mode="inline"
-          selectedKeys={[loc.pathname]}
+          selectedKeys={[selected]}
           items={items}
           onClick={(e) => nav(e.key)}
           style={{ borderInlineEnd: 'none', padding: '4px 8px' }}
@@ -124,7 +112,7 @@ export default function AppLayout() {
             onClick={() => setCollapsed((v) => !v)}
           />
           <Tag color="blue" style={{ borderRadius: 999, margin: 0 }}>
-            L2 · 半隔离
+            iPhone · 单/多设备
           </Tag>
           {dryRun !== null && (
             <Tag color={dryRun ? 'orange' : 'green'} style={{ borderRadius: 999, margin: 0 }}>
@@ -132,7 +120,7 @@ export default function AppLayout() {
             </Tag>
           )}
           <Tag color={brainOk ? 'green' : 'default'} style={{ borderRadius: 999, margin: 0 }}>
-            {brainOk === null ? 'Zoho KB · 检测中' : brainOk ? 'Zoho KB · 在线' : 'Zoho KB · 离线'}
+            {brainOk === null ? '知识库 · 检测中' : brainOk ? '知识库 · 在线' : '知识库 · 离线'}
           </Tag>
           <Tag
             color={realtime === 'online' ? 'green' : realtime === 'connecting' ? 'orange' : 'default'}
@@ -154,14 +142,10 @@ export default function AppLayout() {
           </div>
 
           <Tooltip title={theme === 'light' ? '切换深色' : '切换浅色'}>
-            <Button
-              type="text"
-              icon={theme === 'light' ? <MoonOutlined /> : <SunOutlined />}
-              onClick={toggleTheme}
-            />
+            <Button type="text" icon={theme === 'light' ? <MoonOutlined /> : <SunOutlined />} onClick={toggleTheme} />
           </Tooltip>
           <Badge count={errors} size="small" offset={[-2, 2]}>
-            <Button type="text" icon={<BellOutlined />} onClick={() => nav('/risk')} />
+            <Button type="text" icon={<BellOutlined />} onClick={() => nav('/logs/board')} />
           </Badge>
           <Avatar size={30} icon={<UserOutlined />} style={{ background: '#3370ff' }} />
         </Header>

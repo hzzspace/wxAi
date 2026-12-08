@@ -21,9 +21,10 @@ class AgentConfig:
     window_title: str = field(default_factory=lambda: _env("WXAI_WINDOW_TITLE", "微信"))
 
     # 设备：pc（默认） / ios_app（iPhone 瘦客户端）
-    device: str = field(default_factory=lambda: _env("WXAI_DEVICE", "pc"))
+    device: str = field(default_factory=lambda: _env("WXAI_DEVICE", "ios_app"))
     ios_url: str = field(default_factory=lambda: _env("WXAI_IOS_URL", "http://127.0.0.1:8000"))
     ios_profile: str = field(default_factory=lambda: _env("WXAI_IOS_PROFILE", "profiles/ios_iphone12_app.json"))
+    ios_device_name: str = field(default_factory=lambda: _env("WXAI_IOS_DEVICE", "iphone12"))
 
     # Brain
     brain_url: str = field(default_factory=lambda: _env("WXAI_BRAIN_URL", "http://127.0.0.1:8100"))

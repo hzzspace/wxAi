@@ -35,6 +35,16 @@
 #include "protocol.h"
 #include "wifi.h"
 
+/* 本地凭据（gitignore）：WiFi 与共享 token 覆盖 Kconfig，避免进公开仓库。 */
+#if defined(__has_include)
+#  if __has_include("wifi_creds.h")
+#    include "wifi_creds.h"
+#  endif
+#endif
+#ifndef WXAI_TOKEN_STR
+#define WXAI_TOKEN_STR CONFIG_WXAI_TOKEN
+#endif
+
 static const char *TAG = "wxai.main";
 
 #define RX_CAP (WXAI_MAX_PAYLOAD + WXAI_FRAME_OVERHEAD + 512)
@@ -57,7 +67,7 @@ static int64_t now_ms(void)
 
 static bool token_ok(cJSON *root)
 {
-    const char *want = CONFIG_WXAI_TOKEN;
+    const char *want = WXAI_TOKEN_STR;
     if (!want || !want[0]) {
         return true;  /* 未配置 token：仅限隔离实验网，README 已警告 */
     }

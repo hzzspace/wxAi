@@ -21,7 +21,7 @@ from .esp32 import Esp32Link
 from .ocr import ChatLine, OcrEngine, rebuild_lines
 from .perception import merge_bubbles, strip_noise, strip_sender_labels
 from .vision import Rect
-from .wechat import SafetyAbort
+from .errors import SafetyAbort
 
 log = logging.getLogger("wxai.ios_app")
 

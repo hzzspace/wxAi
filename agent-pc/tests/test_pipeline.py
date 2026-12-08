@@ -5,7 +5,7 @@ from agent.groups import GroupSpec, QuickReply
 from agent.ocr import ChatLine
 from agent.pipeline import AI_TAG, Pipeline, TokenBucket
 from agent.vision import Rect
-from agent.wechat import SafetyAbort
+from agent.errors import SafetyAbort
 
 
 class FakeBrain:

@@ -1,32 +1,28 @@
 import { Navigate, Route, Routes } from 'react-router-dom';
 import AppLayout from './components/AppLayout';
-import Dashboard from './pages/Dashboard';
-import Logs from './pages/Logs';
-import Groups from './pages/Groups';
-import Workflow from './pages/Workflow';
-import Calibration from './pages/Calibration';
+import Overview from './pages/Overview';
 import Devices from './pages/Devices';
-import IosBridge from './pages/IosBridge';
+import DeviceDetail from './pages/DeviceDetail';
 import Inspect from './pages/Inspect';
-import Risk from './pages/Risk';
+import Groups from './pages/Groups';
+import Logs from './pages/Logs';
+import LogsBoard from './pages/LogsBoard';
 import Settings from './pages/Settings';
 
 export default function App() {
   return (
     <Routes>
       <Route element={<AppLayout />}>
-        <Route path="/" element={<Navigate to="/dashboard" replace />} />
-        <Route path="/dashboard" element={<Dashboard />} />
-        <Route path="/logs" element={<Logs />} />
-        <Route path="/groups" element={<Groups />} />
-        <Route path="/workflow" element={<Workflow />} />
-        <Route path="/calibration" element={<Calibration />} />
+        <Route path="/" element={<Navigate to="/overview" replace />} />
+        <Route path="/overview" element={<Overview />} />
         <Route path="/devices" element={<Devices />} />
-        <Route path="/ios" element={<IosBridge />} />
+        <Route path="/devices/:id" element={<DeviceDetail />} />
         <Route path="/inspect" element={<Inspect />} />
-        <Route path="/risk" element={<Risk />} />
+        <Route path="/groups" element={<Groups />} />
+        <Route path="/logs/board" element={<LogsBoard />} />
+        <Route path="/logs" element={<Logs />} />
         <Route path="/settings" element={<Settings />} />
-        <Route path="*" element={<Navigate to="/dashboard" replace />} />
+        <Route path="*" element={<Navigate to="/overview" replace />} />
       </Route>
     </Routes>
   );

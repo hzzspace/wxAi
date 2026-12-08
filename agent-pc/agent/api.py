@@ -74,9 +74,10 @@ class BrainClient:
 
 
 class EventClient:
-    def __init__(self, base_url: str, account: str, timeout: float = 2.0):
+    def __init__(self, base_url: str, account: str, timeout: float = 2.0, device: str = ""):
         self.base_url = base_url.rstrip("/")
         self.account = account
+        self.device = device
         self.timeout = timeout
 
     def heartbeat(self, online: bool = True, **extra) -> None:
@@ -91,12 +92,11 @@ class EventClient:
 
     def event(self, level: str, node: str, msg: str, trace_id: str = "", **extra) -> None:
         try:
-            _post(
-                f"{self.base_url}/api/v1/agent/event",
-                {"level": level, "node": node, "msg": msg, "account": self.account,
-                 "traceId": trace_id, **extra},
-                timeout=self.timeout,
-            )
+            payload = {"level": level, "node": node, "msg": msg, "account": self.account,
+                       "traceId": trace_id, **extra}
+            if self.device:
+                payload.setdefault("device", self.device)
+            _post(f"{self.base_url}/api/v1/agent/event", payload, timeout=self.timeout)
         except ApiError as exc:
             log.debug("事件上报失败（不影响主流程）：%s", exc)
 

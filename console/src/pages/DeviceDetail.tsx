@@ -1,0 +1,336 @@
+import { useEffect, useMemo, useState } from 'react';
+import { useNavigate, useParams } from 'react-router-dom';
+import { Card, Tag, Space, Button, Tabs, Slider, Empty, message, Divider } from 'antd';
+import {
+  ArrowLeftOutlined,
+  ReloadOutlined,
+  ThunderboltOutlined,
+  MobileOutlined,
+  SaveOutlined,
+  SendOutlined,
+  FullscreenOutlined,
+} from '@ant-design/icons';
+
+const API = 'http://127.0.0.1:8000/api/v1';
+
+const ROI: { key: string; label: string; color: string }[] = [
+  { key: 'title', label: '群标题', color: '#722ed1' },
+  { key: 'chat', label: '聊天区', color: '#00b42a' },
+  { key: 'input', label: '输入框', color: '#ff7d00' },
+];
+
+const FEATURES: { key: string; label: string }[] = [
+  { key: 'listBack', label: '列表页 · 返回' },
+  { key: 'listItem', label: '列表页 · 项' },
+  { key: 'listSearch', label: '列表页 · 搜索' },
+  { key: 'chatBack', label: '聊天页 · 返回' },
+  { key: 'chatInput', label: '输入框（键盘收起）' },
+  { key: 'chatSend', label: '发送（键盘收起）' },
+  { key: 'chatInputKb', label: '输入框（键盘弹出）' },
+  { key: 'chatSendKb', label: '发送（键盘弹出）' },
+  { key: 'atBadge', label: '列表页 · @ 角标' },
+];
+
+function Dot({ ok, warn }: { ok: boolean; warn?: boolean }) {
+  return (
+    <span
+      style={{
+        display: 'inline-block',
+        width: 8,
+        height: 8,
+        borderRadius: 4,
+        background: ok ? '#00b42a' : warn ? '#ff7d00' : '#c9cdd4',
+      }}
+    />
+  );
+}
+
+function SliderRow({
+  label,
+  value,
+  onChange,
+  tint = '#3370ff',
+}: {
+  label: string;
+  value: number;
+  onChange: (v: number) => void;
+  tint?: string;
+}) {
+  return (
+    <div style={{ marginBottom: 2 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
+        <span className="text-sub">{label}</span>
+        <span className="mono">{Number(value).toFixed(3)}</span>
+      </div>
+      <Slider min={0} max={1} step={0.005} value={value} onChange={onChange} tooltip={{ open: false }} styles={{ track: { background: tint } }} />
+    </div>
+  );
+}
+
+export default function DeviceDetail() {
+  const { id = '' } = useParams();
+  const nav = useNavigate();
+  const [status, setStatus] = useState<any>(null);
+  const [control, setControl] = useState<any>(null);
+  const [profile, setProfile] = useState<any>({
+    title: { x: 0.22, y: 0.035, w: 0.56, h: 0.07 },
+    chat: { x: 0, y: 0.1, w: 0.82, h: 0.7 },
+    input: { x: 0, y: 0.8, w: 1, h: 0.1 },
+    selfThreshold: 0.55,
+  });
+  const [features, setFeatures] = useState<Record<string, any>>({});
+  const [logs, setLogs] = useState<any[]>([]);
+  const [tick, setTick] = useState(0);
+
+  const loadStatus = () =>
+    fetch(`${API}/ios/${id}/status`).then((r) => r.json()).then((j) => setStatus(j.data)).catch(() => undefined);
+  const loadControl = () =>
+    fetch(`${API}/control/status`).then((r) => r.json()).then((j) => setControl(j.data)).catch(() => undefined);
+  const loadProfile = () =>
+    fetch(`${API}/ios/profile`).then((r) => r.json()).then((j) => j.data && j.data.chat && setProfile(j.data)).catch(() => undefined);
+  const loadFeatures = () =>
+    fetch(`${API}/ios/features`).then((r) => r.json()).then((j) => j.data && setFeatures(j.data)).catch(() => undefined);
+  const loadLogs = () =>
+    fetch(`${API}/logs?device=${encodeURIComponent(id)}&limit=100`).then((r) => r.json()).then((j) => setLogs(j.data || [])).catch(() => undefined);
+
+  useEffect(() => {
+    loadStatus();
+    loadControl();
+    loadProfile();
+    loadFeatures();
+    loadLogs();
+    const t1 = setInterval(() => {
+      loadStatus();
+      loadControl();
+      setTick((x) => x + 1);
+    }, 2000);
+    const t2 = setInterval(loadLogs, 5000);
+    return () => {
+      clearInterval(t1);
+      clearInterval(t2);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [id]);
+
+  const live = !!status?.frameConnected && (status?.age ?? 999) < 10;
+  const esp32 = control?.esp32 || {};
+
+  const autoCalibrate = async () => {
+    try {
+      const r = await fetch(`${API}/ios/${id}/autofit`, { method: 'POST' });
+      const j = await r.json();
+      if (j?.data?.profile) setProfile(j.data.profile);
+      if (j?.data?.features) setFeatures(j.data.features);
+      message.success('已按当前画面自动适配（可再微调）');
+    } catch {
+      message.error('自动适配失败');
+    }
+  };
+
+  const saveProfile = async () => {
+    try {
+      await fetch(`${API}/ios/profile`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(profile),
+      });
+      message.success('区域校准已保存');
+    } catch {
+      message.error('保存失败');
+    }
+  };
+
+  const saveFeatures = async () => {
+    try {
+      await fetch(`${API}/ios/features`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(features),
+      });
+      message.success('特征坐标已保存');
+    } catch {
+      message.error('保存失败');
+    }
+  };
+
+  const sendTest = async () => {
+    try {
+      const r = await fetch(`${API}/ios/${id}/keyboard`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: 'wxAi 测试：链路正常。' }),
+      });
+      const j = await r.json();
+      message.success(`已发送到 ${j?.data?.sent ?? 0} 个键盘`);
+    } catch {
+      message.error('发送失败：键盘未连接');
+    }
+  };
+
+  const setRect = (region: string, field: string, v: number) =>
+    setProfile((p: any) => ({ ...p, [region]: { ...p[region], [field]: v } }));
+  const setPoint = (name: string, axis: string, v: number) =>
+    setFeatures((f) => ({ ...f, [name]: { ...(f[name] || { x: 0.5, y: 0.5 }), [axis]: v } }));
+
+  const logList = useMemo(() => logs.slice(0, 40), [logs]);
+
+  const phone = (
+    <div style={{ width: 230, margin: '0 auto' }}>
+      <div style={{ position: 'relative', borderRadius: 40, padding: 9, background: '#1d1d20', boxShadow: '0 18px 40px rgba(0,0,0,.35)' }}>
+        <div style={{ position: 'relative', borderRadius: 32, overflow: 'hidden', aspectRatio: '1170 / 2532', background: '#000' }}>
+          {live ? (
+            <img
+              src={`${API}/ios/${id}/frame.jpg?t=${tick}`}
+              alt={id}
+              style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+            />
+          ) : (
+            <div style={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center', color: '#4e5969', textAlign: 'center', padding: 20 }}>
+              <div>
+                <MobileOutlined style={{ fontSize: 34 }} />
+                <div style={{ marginTop: 8, fontSize: 12 }}>等待画面</div>
+              </div>
+            </div>
+          )}
+          <div style={{ position: 'absolute', top: 0, left: '50%', transform: 'translateX(-50%)', width: '46%', height: 18, background: '#1d1d20', borderBottomLeftRadius: 12, borderBottomRightRadius: 12 }} />
+        </div>
+      </div>
+      <div style={{ textAlign: 'center', marginTop: 10 }}>
+        <b className="mono">{id}</b>{' '}
+        <Tag color={live ? 'green' : 'default'}>{live ? 'LIVE' : '待命'}</Tag>
+      </div>
+    </div>
+  );
+
+  const matrix = (
+    <Card size="small" title="链路状态" style={{ borderRadius: 12 }}>
+      {[
+        ['PC ↔ iPhone（画面）', live, live ? '实时' : status?.frameConnected ? '已连但无帧' : '未连'],
+        ['PC ↔ ESP32（WiFi/TCP）', !!esp32.connected, esp32.connected ? '已连接' : '未连接'],
+        ['ESP32 ↔ iPhone（BLE HID）', esp32.ble === true, esp32.ble === true ? 'BLE 已连' : esp32.ble === false ? '断开' : '未知'],
+        ['iPhone 键盘扩展', (status?.keyboardClients ?? 0) > 0, `${status?.keyboardClients ?? 0} 个`],
+      ].map(([label, ok, text]) => (
+        <div key={String(label)} style={{ display: 'flex', justifyContent: 'space-between', padding: '6px 0' }}>
+          <Space><Dot ok={!!ok} warn={label === 'ESP32 ↔ iPhone（BLE HID）' && esp32.ble == null} /> {label as string}</Space>
+          <span className="text-sub">{text as string}</span>
+        </div>
+      ))}
+      <Divider style={{ margin: '8px 0' }} />
+      <div className="text-sub" style={{ fontSize: 12 }}>
+        画面 {status?.width && status?.height ? `${status.width}×${status.height}` : '—'} · seq {status?.seq ?? '-'} ·{' '}
+        {status?.age != null ? `${Number(status.age).toFixed(1)}s 前` : '无帧'}
+      </div>
+      <Space wrap style={{ marginTop: 10 }}>
+        <Button size="small" icon={<SendOutlined />} onClick={sendTest}>测试键盘</Button>
+        <Button size="small" icon={<FullscreenOutlined />} onClick={() => window.open(`${API}/ios/${id}/frame.jpg?t=${Date.now()}`, '_blank')}>
+          查看大图
+        </Button>
+        <Button size="small" icon={<ReloadOutlined />} onClick={() => { loadStatus(); loadProfile(); loadFeatures(); }}>刷新</Button>
+      </Space>
+    </Card>
+  );
+
+  return (
+    <>
+      <div className="page-title">
+        <div>
+          <Space>
+            <Button size="small" icon={<ArrowLeftOutlined />} onClick={() => nav('/devices')}>设备</Button>
+            <h2 style={{ margin: 0 }}>{id}</h2>
+            <Tag color={live ? 'green' : 'default'}>{live ? 'LIVE' : '待命'}</Tag>
+          </Space>
+          <div className="page-sub">设备详情 · 链路 / 画面 / 校准 / 日志</div>
+        </div>
+      </div>
+
+      <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', alignItems: 'flex-start' }}>
+        <div className="panel" style={{ padding: 18, flex: '0 0 280px' }}>{phone}</div>
+        <div style={{ flex: 1, minWidth: 320 }}>{matrix}</div>
+      </div>
+
+      <div className="panel" style={{ padding: 16, marginTop: 16 }}>
+        <Tabs
+          defaultActiveKey="roi"
+          items={[
+            {
+              key: 'roi',
+              label: '区域校准',
+              children: (
+                <>
+                  <Space style={{ marginBottom: 12 }}>
+                    <Button type="primary" icon={<ThunderboltOutlined />} onClick={autoCalibrate}>
+                      自动全屏适配
+                    </Button>
+                    <Button icon={<SaveOutlined />} onClick={saveProfile}>保存区域</Button>
+                  </Space>
+                  {ROI.map((r) => (
+                    <Card key={r.key} size="small" title={<span style={{ color: r.color }}>{r.label}</span>} style={{ marginBottom: 12, borderRadius: 10 }}>
+                      {(['x', 'y', 'w', 'h'] as const).map((f) => (
+                        <SliderRow key={f} label={f.toUpperCase()} value={profile?.[r.key]?.[f] ?? 0} onChange={(v) => setRect(r.key, f, v)} tint={r.color} />
+                      ))}
+                    </Card>
+                  ))}
+                </>
+              ),
+            },
+            {
+              key: 'features',
+              label: '特征校准',
+              children: (
+                <>
+                  <Space style={{ marginBottom: 12 }}>
+                    <Button type="primary" icon={<ThunderboltOutlined />} onClick={autoCalibrate}>
+                      自动适配
+                    </Button>
+                    <Button icon={<SaveOutlined />} onClick={saveFeatures}>保存特征</Button>
+                  </Space>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill,minmax(260px,1fr))', gap: 12 }}>
+                    {FEATURES.map((f) => {
+                      const p = features?.[f.key] || { x: 0.5, y: 0.5 };
+                      return (
+                        <Card key={f.key} size="small" title={f.label} style={{ borderRadius: 10 }}>
+                          <SliderRow label="X" value={p.x} onChange={(v) => setPoint(f.key, 'x', v)} />
+                          <SliderRow label="Y" value={p.y} onChange={(v) => setPoint(f.key, 'y', v)} tint="#722ed1" />
+                        </Card>
+                      );
+                    })}
+                  </div>
+                </>
+              ),
+            },
+            {
+              key: 'logs',
+              label: '设备日志',
+              children: logList.length === 0 ? (
+                <Empty description="该设备暂无日志" />
+              ) : (
+                <div style={{ maxHeight: 420, overflow: 'auto' }}>
+                  {logList.map((l) => (
+                    <div key={l.id} style={{ display: 'flex', gap: 10, padding: '4px 0', fontFamily: 'monospace', fontSize: 12 }}>
+                      <span style={{ color: 'var(--text-3)', width: 74 }}>{new Date(l.ts).toLocaleTimeString()}</span>
+                      <Tag color={l.level === 'ERROR' ? 'red' : l.level === 'WARN' ? 'orange' : 'blue'} style={{ marginInlineEnd: 0 }}>{l.node}</Tag>
+                      <span style={{ flex: 1 }}>{l.msg}</span>
+                    </div>
+                  ))}
+                </div>
+              ),
+            },
+            {
+              key: 'guide',
+              label: '使用步骤',
+              children: (
+                <div className="text-sub" style={{ lineHeight: 2 }}>
+                  1. iPhone 打开 wxAi Bridge →「一键开始广播」<br />
+                  2. 回微信「固件群」，保持前台<br />
+                  3. iPhone 设置 → 蓝牙 → 连接 `wxAi HID`（ESP32）<br />
+                  4. 微信输入框切到 wxAi Keyboard（需完全访问）<br />
+                  5. 自动全屏适配 → 微调 → 保存
+                </div>
+              ),
+            },
+          ]}
+        />
+      </div>
+    </>
+  );
+}

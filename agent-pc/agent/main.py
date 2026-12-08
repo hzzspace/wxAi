@@ -26,7 +26,7 @@ from .api import ApiError, BrainClient, EventClient
 from .config import AgentConfig
 from .esp32 import Esp32Link
 from .pipeline import Pipeline, Stats
-from .wechat import SafetyAbort, WindowSession
+from .errors import SafetyAbort
 
 log = logging.getLogger("wxai")
 
@@ -46,13 +46,10 @@ def setup_logging(level: str = "INFO") -> None:
 
 
 def build_real(cfg: AgentConfig):
-    from .capture import Win32Capture, enable_dpi_awareness, ensure_visible, find_window
     from .groups import Registry
     from .ios_app import IosProfile, IosSession
     from .ocr import RapidOcr
-    from .vision import CvMatcher
 
-    enable_dpi_awareness()
     link = Esp32Link(cfg)
     if not cfg.dry_run and not link.connect():
         raise SafetyAbort("ESP32 连接失败；拒绝进入可发送状态")
@@ -62,24 +59,11 @@ def build_real(cfg: AgentConfig):
         raise SafetyAbort(f"群白名单为空或未配置：{cfg.groups_file}（默认拒绝，拒绝启动）")
 
     ocr = RapidOcr(cfg.ocr_min_conf, cfg.ocr_det_limit)
-    if getattr(cfg, "device", "pc") == "ios_app":
-        session = IosSession(cfg, link, ocr, IosProfile.load(cfg.ios_profile))
-        log.info("设备：iPhone 瘦客户端；PC 负责 OCR/决策，回复走键盘扩展 + ESP32 回车")
-    else:
-        win = find_window(cfg.window_title)
-        if win is None:
-            raise SafetyAbort(f"未找到微信窗口「{cfg.window_title}」，请先登录并保持窗口可见")
-        ensure_visible(win)
-        session = WindowSession(
-            cfg=cfg,
-            link=link,
-            capture=Win32Capture(),
-            matcher=CvMatcher(cfg.template_dir),
-            ocr=ocr,
-        )
+    session = IosSession(cfg, link, ocr, IosProfile.load(cfg.ios_profile))
+    log.info("设备：iPhone 瘦客户端；PC 负责 OCR/决策，回复走键盘扩展 + ESP32 回车")
 
     brain = BrainClient(cfg.brain_url, cfg.brain_timeout)
-    events = EventClient(cfg.orchestrator_url, cfg.account_name)
+    events = EventClient(cfg.orchestrator_url, cfg.account_name, device=getattr(cfg, "ios_device_name", ""))
     pipeline = Pipeline(cfg=cfg, session=session, brain=brain, events=events, registry=registry)
     return pipeline, link
 
@@ -133,21 +117,6 @@ def cmd_selfcheck(cfg: AgentConfig) -> int:
     print(f"微信版本      : {cfg.wechat_version}")
     print(f"dry_run       : {cfg.dry_run}")
 
-    if sys.platform != "win32":
-        print("截屏/剪贴板  : SKIP（非 Windows）")
-    else:
-        from .capture import enable_dpi_awareness, find_window, list_windows
-
-        enable_dpi_awareness()
-        win = find_window(cfg.window_title)
-        if win:
-            print(f"微信窗口      : OK hwnd={win.hwnd} {win.width}x{win.height} @({win.x},{win.y})")
-        else:
-            print(f"微信窗口      : FAIL 未找到「{cfg.window_title}」")
-            for w in list_windows()[:8]:
-                print(f"                - {w.title!r} {w.width}x{w.height}")
-            ok = False
-
     try:
         brain = BrainClient(cfg.brain_url, timeout=3)
         h = brain.health()
@@ -177,12 +146,6 @@ def cmd_selfcheck(cfg: AgentConfig) -> int:
         else:
             print(f"ESP32 连接    : FAIL（host={cfg.esp32_host}）")
             ok = False
-
-    tdir = Path(cfg.template_dir)
-    # 4.x 主链路用 OCR 触发与 OCR 找「引用」，模板只做增强，不再强制
-    optional = ["at_badge.png", "quote_menu.png", "send_btn.png"]
-    present = [n for n in optional if (tdir / n).exists()]
-    print(f"模板          : {len(present)}/{len(optional)} 个可选模板（缺失不影响主链路）")
 
     from .groups import Registry
 
@@ -232,10 +195,7 @@ def cmd_run(cfg: AgentConfig, once: bool) -> int:
     groups = pipeline.registry.enabled
     if groups:
         if cfg.dry_run:
-            if getattr(cfg, "device", "pc") == "ios_app":
-                log.info("dry-run：iPhone 会话只记录不发送；请保持 iPhone 停在「%s」", groups[0].name)
-            else:
-                log.info("dry-run：跳过自动切换群（需要 ESP32 HID）；当前窗口请手动停在「%s」", groups[0].name)
+            log.info("dry-run：iPhone 会话只记录不发送；请保持 iPhone 停在「%s」", groups[0].name)
         else:
             ok = pipeline.session.ensure_group(groups[0].name)
             log.info("启动聚焦群「%s」：%s", groups[0].name, "OK" if ok else "未切换（等待人工）")
@@ -359,7 +319,7 @@ def main(argv: list[str] | None = None) -> int:
     pr = sub.add_parser("run", help="实机轮询")
     pr.add_argument("--live", action="store_true", help="真正发送（默认 dry-run）")
     pr.add_argument("--once", action="store_true", help="只轮询一次")
-    pr.add_argument("--device", choices=["pc", "ios_app"], default=None, help="设备适配器")
+    pr.add_argument("--device", choices=["ios_app"], default="ios_app", help="设备适配器（仅 iPhone）")
     sub.add_parser("inspect", help="巡检队列执行器（默认 dry-run）")
     sub.add_parser("discover", help="UDP 广播发现 ESP32")
     ph = sub.add_parser("hwtest", help="硬件闭环自检：绝对鼠标 + 点击 + HID 键盘（会真实操作）")
