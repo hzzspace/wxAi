@@ -19,6 +19,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var cfgFps = SharedConfig.fps
     private var cfgWidth = SharedConfig.maxWidth
     private var cfgQuality = SharedConfig.jpegQuality
+    private var sendingFrame = false
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         SharedConfig.registerDefaults()
@@ -113,7 +114,11 @@ final class SampleHandler: RPBroadcastSampleHandler {
             put32(UInt32(outH))
             packet.append(jpeg)
 
-            ws?.send(data: packet)
+            guard !sendingFrame, let client = ws else { return }
+            sendingFrame = true
+            client.send(data: packet) { [weak self] in
+                self?.sendingFrame = false
+            }
             SharedConfig.setStatus("frameAt", Date().timeIntervalSince1970)
             SharedConfig.setStatus("width", outW)
             SharedConfig.setStatus("height", outH)

@@ -14,21 +14,45 @@ export default function FrameView({ device }: { device: string }) {
       const proto = location.protocol === 'https:' ? 'wss' : 'ws';
       ws = new WebSocket(`${proto}://${location.host}/ws/ios/preview?device=${encodeURIComponent(device)}`);
       ws.binaryType = 'blob';
-      ws.onmessage = async (ev) => {
-        if (!alive) return;
+      let decoding = false;
+      let pending: Blob | null = null;
+
+      const draw = async (blob: Blob) => {
         try {
-          const bmp = await createImageBitmap(ev.data as Blob);
+          const bmp = await createImageBitmap(blob);
           const c = ref.current;
-          if (!c) return;
-          if (c.width !== bmp.width || c.height !== bmp.height) {
-            c.width = bmp.width;
-            c.height = bmp.height;
+          if (c) {
+            if (c.width !== bmp.width || c.height !== bmp.height) {
+              c.width = bmp.width;
+              c.height = bmp.height;
+            }
+            c.getContext('2d')?.drawImage(bmp, 0, 0);
           }
-          c.getContext('2d')?.drawImage(bmp, 0, 0);
           bmp.close();
         } catch {
           /* skip broken frame */
         }
+      };
+
+      const pump = async () => {
+        if (decoding) return;
+        decoding = true;
+        try {
+          while (alive && pending) {
+            const blob = pending;
+            pending = null;
+            await draw(blob);
+          }
+        } finally {
+          decoding = false;
+        }
+      };
+
+      ws.onmessage = (ev) => {
+        if (!alive) return;
+        // 只保留最新一帧；解码慢时丢中间帧，避免越积越慢（20 秒延迟就是这么来的）
+        pending = ev.data as Blob;
+        void pump();
       };
       ws.onclose = () => {
         if (alive) retry = setTimeout(connect, 700);

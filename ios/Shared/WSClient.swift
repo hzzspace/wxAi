@@ -55,13 +55,17 @@ final class WSClient {
         }
     }
 
-    func send(data: Data) {
+    func send(data: Data, completion: (() -> Void)? = nil) {
         queue.async { [weak self] in
-            guard let self, let task = self.task else { return }
+            guard let self, let task = self.task else {
+                completion?()
+                return
+            }
             task.send(.data(data)) { [weak self] error in
                 if let error {
                     self?.onError?(error.localizedDescription)
                 }
+                completion?()
             }
         }
     }
