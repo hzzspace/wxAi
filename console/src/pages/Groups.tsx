@@ -232,15 +232,15 @@ export default function Groups() {
       ),
     },
     {
-      title: '状态',
+      title: '巡检',
       dataIndex: 'status',
       width: 110,
       render: (v: string, r: Group) => (
         <Switch
           size="small"
           checked={v === 'online'}
-          checkedChildren="在线"
-          unCheckedChildren="暂停"
+          checkedChildren="开"
+          unCheckedChildren="关"
           onChange={(checked) => patch(r.id, { status: checked ? 'online' : 'paused' })}
         />
       ),
@@ -270,8 +270,8 @@ export default function Groups() {
         <div>
           <h2>监听群组</h2>
           <div className="page-sub">
-            共 {rows.length} 个群 · 在线 {rows.filter((r) => r.status === 'online').length} 个 ·
-            触发词与限速可热更新
+            共 {rows.length} 个群 · 巡检开 {rows.filter((r) => r.status === 'online').length} 个 ·
+            「巡检」开关关掉后该群不读消息、不回复；触发词与限速热更新
           </div>
         </div>
         <Space>

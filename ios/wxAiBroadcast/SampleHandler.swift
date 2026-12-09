@@ -16,6 +16,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var ws: WSClient?
     private var seq = 0
     private var lastSentAt: CFTimeInterval = 0
+    private var cfgFps = SharedConfig.fps
+    private var cfgWidth = SharedConfig.maxWidth
+    private var cfgQuality = SharedConfig.jpegQuality
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         SharedConfig.registerDefaults()
@@ -30,16 +33,31 @@ final class SampleHandler: RPBroadcastSampleHandler {
         client.onError = { message in
             SharedConfig.setStatus("lastError", message)
         }
+        client.onText = { [weak self] text in
+            self?.applyConfig(text)
+        }
         ws = client
         client.connect()
+    }
+
+    /// 控制台通过 WebSocket 下发画面参数：保存即生效，不依赖 App Group。
+    private func applyConfig(_ text: String) {
+        guard let data = text.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (obj["type"] as? String) == "config" else { return }
+        if let v = obj["fps"] as? Int { cfgFps = max(1, min(v, 60)) }
+        if let v = obj["maxWidth"] as? Int { cfgWidth = max(320, min(v, 720)) }
+        if let v = obj["jpegQuality"] as? Double { cfgQuality = min(0.9, max(0.2, v)) }
+        SharedConfig.setStatus("cfgFps", cfgFps)
+        SharedConfig.setStatus("cfgWidth", cfgWidth)
     }
 
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer, with sampleBufferType: RPSampleBufferType) {
         guard sampleBufferType == .video else { return }
 
         let now = CACurrentMediaTime()
-        // 固定帧率，不做空闲降频：流畅优先。
-        let maxFps = Double(min(max(1, SharedConfig.fps), 30))
+        // 固定帧率，不做空闲降频：流畅优先；参数可由控制台热下发。
+        let maxFps = Double(min(cfgFps, 60))
         guard now - lastSentAt >= 1.0 / maxFps else { return }
         lastSentAt = now
 
@@ -60,7 +78,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 .cropped(to: rect)
                 .transformed(by: CGAffineTransform(translationX: -rect.minX, y: -rect.minY))
 
-            let maxW = CGFloat(min(SharedConfig.maxWidth, 600))
+            let highFps = cfgFps >= 50
+            let maxW = CGFloat(min(cfgWidth, highFps ? 480 : 600))
             if image.extent.width > maxW {
                 let scale = maxW / image.extent.width
                 image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
@@ -68,7 +87,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
             let outW = Int(image.extent.width.rounded())
             let outH = Int(image.extent.height.rounded())
 
-            let quality = min(SharedConfig.jpegQuality, 0.52)
+            let quality = min(cfgQuality, highFps ? 0.45 : 0.52)
             let key = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
             guard let jpeg = ciContext.jpegRepresentation(
                 of: image,

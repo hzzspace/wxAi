@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { Card, Tag, Space, Button, Tabs, Slider, Empty, message, Divider } from 'antd';
+import { Card, Tag, Space, Button, Tabs, Slider, Empty, message, Divider, Select, InputNumber } from 'antd';
 import PointerCalib from '../components/PointerCalib';
 import FrameView from '../components/FrameView';
 import {
@@ -83,6 +83,7 @@ export default function DeviceDetail() {
   const [features, setFeatures] = useState<Record<string, any>>({});
   const [logs, setLogs] = useState<any[]>([]);
   const [frameSrc, setFrameSrc] = useState('');
+  const [frameCfg, setFrameCfg] = useState<{ fps: number; maxWidth: number; jpegQuality: number }>({ fps: 30, maxWidth: 600, jpegQuality: 0.52 });
   const frameUrlRef = useRef('');
 
   const loadStatus = () =>
@@ -93,6 +94,22 @@ export default function DeviceDetail() {
     fetch(`${API}/ios/profile`).then((r) => r.json()).then((j) => j.data && j.data.chat && setProfile(j.data)).catch(() => undefined);
   const loadFeatures = () =>
     fetch(`${API}/ios/features`).then((r) => r.json()).then((j) => j.data && setFeatures(j.data)).catch(() => undefined);
+  const loadFrameCfg = () =>
+    fetch(`${API}/ios/${id}/config`).then((r) => r.json()).then((j) => j.data && setFrameCfg(j.data)).catch(() => undefined);
+  const applyFrameCfg = async () => {
+    try {
+      const r = await fetch(`${API}/ios/${id}/config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(frameCfg),
+      });
+      const j = await r.json();
+      if (j.data) setFrameCfg(j.data);
+      message.success('画面参数已下发（立即生效）');
+    } catch {
+      message.error('下发失败');
+    }
+  };
   const loadLogs = () =>
     fetch(`${API}/logs?device=${encodeURIComponent(id)}&limit=100`).then((r) => r.json()).then((j) => setLogs(j.data || [])).catch(() => undefined);
 
@@ -102,6 +119,7 @@ export default function DeviceDetail() {
     loadProfile();
     loadFeatures();
     loadLogs();
+    loadFrameCfg();
     const t1 = setInterval(() => {
       loadStatus();
       loadControl();
@@ -267,7 +285,46 @@ export default function DeviceDetail() {
         <Button size="small" icon={<FullscreenOutlined />} onClick={() => window.open(`${API}/ios/${id}/frame.jpg?t=${Date.now()}`, '_blank')}>
           查看大图
         </Button>
-        <Button size="small" icon={<ReloadOutlined />} onClick={() => { loadStatus(); loadProfile(); loadFeatures(); }}>刷新</Button>
+        <Button size="small" icon={<ReloadOutlined />} onClick={() => { loadStatus(); loadProfile(); loadFeatures(); loadFrameCfg(); }}>刷新</Button>
+      </Space>
+      <Divider style={{ margin: '8px 0' }} />
+      <Space wrap size={8}>
+        <span className="text-sub" style={{ fontSize: 12 }}>画面参数</span>
+        <Select
+          size="small"
+          value={frameCfg.fps}
+          style={{ width: 92 }}
+          onChange={(v) => setFrameCfg((c) => ({ ...c, fps: v }))}
+          options={[
+            { value: 30, label: '30 fps' },
+            { value: 40, label: '40 fps' },
+            { value: 50, label: '50 fps' },
+            { value: 60, label: '60 fps' },
+          ]}
+        />
+        <Select
+          size="small"
+          value={frameCfg.maxWidth}
+          style={{ width: 110 }}
+          onChange={(v) => setFrameCfg((c) => ({ ...c, maxWidth: v }))}
+          options={[
+            { value: 480, label: '480p' },
+            { value: 540, label: '540p' },
+            { value: 600, label: '600p' },
+            { value: 720, label: '720p' },
+          ]}
+        />
+        <InputNumber
+          size="small"
+          min={0.3}
+          max={0.9}
+          step={0.02}
+          value={frameCfg.jpegQuality}
+          onChange={(v) => setFrameCfg((c) => ({ ...c, jpegQuality: Number(v) || 0.52 }))}
+          style={{ width: 78 }}
+        />
+        <Button size="small" type="primary" onClick={applyFrameCfg}>应用</Button>
+        <span className="text-sub" style={{ fontSize: 11 }}>60fps 自动降到 480p</span>
       </Space>
     </Card>
   );

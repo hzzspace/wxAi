@@ -54,8 +54,8 @@ struct SettingsView: View {
             HStack {
                 Text("画面帧率").font(.system(size: 13))
                 Picker("画面帧率", selection: Binding(
-                    get: { fps >= 24 ? 3 : fps >= 12 ? 2 : fps >= 6 ? 1 : 0 },
-                    set: { fps = [6, 12, 24, 30][$0] }
+                    get: { fps >= 55 ? 3 : fps >= 45 ? 2 : fps >= 35 ? 1 : 0 },
+                    set: { fps = [30, 40, 50, 60][$0] }
                 )) {
                     Text("低").tag(0)
                     Text("中").tag(1)
@@ -64,14 +64,14 @@ struct SettingsView: View {
                 }
                 .pickerStyle(.segmented)
             }
-            Text("低 = 6fps · 中 = 12fps · 高 = 24fps · 超高 = 30fps")
+            Text("30 / 40 / 50 / 60 fps；60fps 会自动降到 480p 保证稳定")
                 .font(.system(size: 11))
                 .foregroundColor(.secondary)
             Picker("最大宽度", selection: $maxWidth) {
+                Text("480").tag(480)
                 Text("540").tag(540)
-                Text("640").tag(640)
+                Text("600").tag(600)
                 Text("720").tag(720)
-                Text("1080").tag(1080)
             }
             .pickerStyle(.segmented)
             HStack {

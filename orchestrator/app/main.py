@@ -161,6 +161,8 @@ def _ios_slot(device: str) -> dict[str, Any]:
             "frameConnected": False,
             "keyboards": set(),
             "subs": set(),
+            "ws": None,
+            "config": {},
         }
         IOS_DEVICES[device] = slot
     return slot
@@ -598,8 +600,11 @@ async def ios_frame_ws(ws: WebSocket):
     device = ws.query_params.get("device", "iphone")
     slot = _ios_slot(device)
     slot["frameConnected"] = True
+    slot["ws"] = ws
     IOS_FRAME_CONNECTED = True
     try:
+        if slot.get("config"):
+            await ws.send_text(json.dumps({"type": "config", **slot["config"]}, ensure_ascii=False))
         while True:
             packet = await ws.receive()
             if packet.get("type") == "websocket.disconnect":
@@ -652,6 +657,7 @@ async def ios_frame_ws(ws: WebSocket):
     finally:
         IOS_FRAME_CONNECTED = False
         slot["frameConnected"] = False
+        slot["ws"] = None
 
 
 @app.websocket("/ws/ios/preview")
@@ -674,6 +680,42 @@ async def ios_preview_ws(ws: WebSocket):
         pass
     finally:
         slot.setdefault("subs", set()).discard(q)
+
+
+class FrameConfig(BaseModel):
+    fps: int | None = None
+    maxWidth: int | None = None
+    jpegQuality: float | None = None
+
+
+@app.get("/api/v1/ios/{device}/config")
+async def ios_config_get(device: str):
+    slot = _ios_slot(device)
+    cfg = {"fps": 30, "maxWidth": 600, "jpegQuality": 0.52}
+    cfg.update(slot.get("config") or {})
+    return {"code": 0, "data": cfg}
+
+
+@app.post("/api/v1/ios/{device}/config")
+async def ios_config_set(device: str, body: FrameConfig):
+    slot = _ios_slot(device)
+    cfg = dict(slot.get("config") or {})
+    for key, val in body.model_dump(exclude_none=True).items():
+        if key == "fps":
+            cfg["fps"] = max(1, min(int(val), 60))
+        elif key == "maxWidth":
+            cfg["maxWidth"] = max(320, min(int(val), 720))
+        elif key == "jpegQuality":
+            cfg["jpegQuality"] = max(0.2, min(float(val), 0.9))
+    slot["config"] = cfg
+    ws = slot.get("ws")
+    if ws is not None:
+        try:
+            await ws.send_text(json.dumps({"type": "config", **cfg}, ensure_ascii=False))
+        except Exception:  # noqa: BLE001
+            pass
+    make_log("INFO", "画面", f"[{device}] 画面参数已下发 {cfg}", device=device)
+    return {"code": 0, "data": cfg}
 
 
 @app.get("/api/v1/ios/status")
