@@ -71,7 +71,6 @@ final class H264Encoder {
             duration: .invalid,
             frameProperties: nil,
             sourceFrameRefcon: nil,
-            infoFlagsOut: nil,
             outputHandler: { [weak self] status, _, sampleBuffer in
                 guard let self else { return }
                 self.lock.lock()
