@@ -651,6 +651,8 @@ def _start_web_sync(products: list[str], locale: str, limit: int, refresh_days: 
         "progress": {"done": 0, "total": 0},
         "result": None,
     }
+    # 记录本次尝试，避免进程重启后在间隔内反复触发全量抓取
+    _save_web_meta({**_web_meta(), "lastAttemptAt": time.time()})
 
     def _progress(prog: dict) -> None:
         cur = state.get("websync") or {}
@@ -712,13 +714,14 @@ def _web_scheduler() -> None:
         return
     interval = float(os.environ.get("WXAI_WEB_INTERVAL_HOURS", "24"))
     products = [p.strip() for p in os.environ.get("WXAI_WEB_PRODUCTS", "desk,crm").split(",") if p.strip()]
-    limit = int(os.environ.get("WXAI_WEB_LIMIT", "800"))
+    limit = int(os.environ.get("WXAI_WEB_LIMIT", "300"))
     while True:
         try:
             if not products:
                 time.sleep(1800)
                 continue
-            last = float(_web_meta().get("finishedAt", 0))
+            meta = _web_meta()
+            last = max(float(meta.get("finishedAt", 0)), float(meta.get("lastAttemptAt", 0)))
             running = bool((state.get("websync") or {}).get("running"))
             if not running and time.time() - last >= interval * 3600:
                 log.info("自动同步官方文档：%s", products)
