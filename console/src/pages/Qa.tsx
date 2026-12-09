@@ -87,7 +87,7 @@ export default function Qa() {
   const [sync, setSync] = useState<any>(null);
   const [syncing, setSyncing] = useState(false);
   const [webProducts, setWebProducts] = useState<string[]>(['desk', 'crm']);
-  const [webLocale, setWebLocale] = useState('auto');
+  const [webLocale, setWebLocale] = useState('en');
   const [webLimit, setWebLimit] = useState<number>(300);
   const [webRefresh, setWebRefresh] = useState<number>(0);
   const [webSync, setWebSync] = useState<any>(null);
@@ -616,9 +616,9 @@ export default function Qa() {
                   onChange={setWebLocale}
                   style={{ width: 150 }}
                   options={[
+                    { value: 'en', label: '国际版英文（最新，推荐）' },
+                    { value: 'zh', label: '仅中文（更新较慢）' },
                     { value: 'auto', label: '中文优先（自动）' },
-                    { value: 'zh', label: '仅中文' },
-                    { value: 'en', label: '仅英文' },
                   ]}
                 />
                 <InputNumber
@@ -663,8 +663,8 @@ export default function Qa() {
                 </div>
               )}
               <div className="text-sub" style={{ fontSize: 11 }}>
-                中文源：help.zoho.com.cn；Desk / CRM 没有中文官方文档，自动使用英文源，回答时由模型翻译成中文。
-                首次同步建议先选 Desk + CRM、上限 300 篇，跑完再追加其他产品。
+                国际版（help.zoho.com）更新最快，中文帮助中心（help.zoho.com.cn）内容较旧且不少文章只有截图。
+                Desk / CRM 只有英文官方文档，回答时由模型用中文表达。首次先选 Desk + CRM、上限 900 篇，跑不完再点一次会续传。
               </div>
             </Space>
           </Card>

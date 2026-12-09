@@ -663,18 +663,28 @@ def _start_web_sync(products: list[str], locale: str, limit: int, refresh_days: 
         try:
             crawler = ZohoDocsCrawler()
             state_json = _load_web_state()
+            acc = {"chunks": 0, "docs": 0}
+
+            def _on_doc(doc) -> None:
+                chunks = docs_to_chunks([doc])
+                state["retriever"].add_chunks(chunks)
+                _append_web(chunks)
+                acc["chunks"] += len(chunks)
+                acc["docs"] += 1
+                # 每 10 篇落一次状态，进程中断也能续跑
+                if acc["docs"] % 10 == 0:
+                    _save_web_state(state_json)
+
             docs, report = crawler.sync(
                 seeds,
                 state_json,
                 limit=max(1, min(limit, 5000)),
                 refresh_days=max(0, refresh_days),
                 progress=_progress,
+                on_doc=_on_doc,
             )
-            chunks = docs_to_chunks(docs)
-            report.chunks = len(chunks)
+            report.chunks = acc["chunks"]
             retriever: HybridRetriever = state["retriever"]
-            retriever.add_chunks(chunks)
-            _append_web(chunks)
             _rewrite_web(retriever)
             _save_web_state(state_json)
             state["synced_at"] = datetime.now(timezone.utc)
@@ -714,6 +724,7 @@ def _web_scheduler() -> None:
         return
     interval = float(os.environ.get("WXAI_WEB_INTERVAL_HOURS", "24"))
     products = [p.strip() for p in os.environ.get("WXAI_WEB_PRODUCTS", "desk,crm").split(",") if p.strip()]
+    locale = os.environ.get("WXAI_WEB_LOCALE", "en")
     limit = int(os.environ.get("WXAI_WEB_LIMIT", "300"))
     while True:
         try:
@@ -725,7 +736,7 @@ def _web_scheduler() -> None:
             running = bool((state.get("websync") or {}).get("running"))
             if not running and time.time() - last >= interval * 3600:
                 log.info("自动同步官方文档：%s", products)
-                _start_web_sync(products, "auto", limit, int(interval))
+                _start_web_sync(products, locale, limit, int(interval))
         except Exception:  # noqa: BLE001
             log.exception("自动同步调度失败")
         time.sleep(1800)

@@ -212,6 +212,8 @@ class ZohoDocsCrawler:
                             continue
                         if url not in seen_cats:
                             frontier.add(url)
+                    if progress:
+                        progress({"categories": len(seen_cats), "articles": len(articles)})
             if progress:
                 progress({"categories": len(seen_cats), "articles": len(articles)})
         return articles
@@ -261,6 +263,7 @@ class ZohoDocsCrawler:
         limit: int = 300,
         refresh_days: int = 0,
         progress: Callable[[dict], None] | None = None,
+        on_doc: Callable[["WebDoc"], None] | None = None,
     ) -> tuple[list[WebDoc], WebSyncReport]:
         """seeds: [(product, url, locale)]；state: url -> {hash, title, fetched_at}"""
         report = WebSyncReport()
@@ -365,6 +368,11 @@ class ZohoDocsCrawler:
                         "product": doc.product,
                         "locale": doc.locale,
                     }
+                    if on_doc is not None:
+                        try:
+                            on_doc(doc)
+                        except Exception as exc:  # noqa: BLE001
+                            report.errors.append(f"persist: {exc}"[:200])
                 if progress:
                     progress(
                         {
