@@ -92,6 +92,37 @@ TEMPLATES: dict[str, Template] = {
 }
 
 
+_TIER_RX: list[tuple[re.Pattern[str], tuple[str, ...]]] = [
+    (re.compile(r"专业版|Professional", re.I), ("professional", "专业版")),
+    (re.compile(r"企业版|Enterprise", re.I), ("enterprise", "企业版")),
+    (re.compile(r"标准版|Standard", re.I), ("standard", "标准版")),
+    (re.compile(r"免费版|Express|Free", re.I), ("express", "免费", "free")),
+    (re.compile(r"旗舰版|终极版|Ultimate", re.I), ("ultimate", "旗舰", "终极")),
+]
+
+
+def focus_context(question: str, context: str) -> str:
+    """按问题里的套餐名收窄证据，避免模板抓到别的套餐的数字。"""
+    if not question:
+        return context
+    for rx, keys in _TIER_RX:
+        if not rx.search(question):
+            continue
+        picked: list[str] = []
+        for part in re.split(r"[。；;\n]", context):
+            for clause in re.split(r"[，,]", part):
+                clause = clause.strip()
+                if not clause or not re.search(r"\d", clause):
+                    continue
+                if any(k in clause.lower() for k in keys):
+                    picked.append(clause)
+            if len(picked) >= 2:
+                break
+        if picked:
+            return "，".join(picked)
+    return context
+
+
 def _extract(slot: Slot, context: str) -> str | None:
     m = re.search(slot.pattern, context, re.IGNORECASE)
     if not m:
@@ -111,11 +142,13 @@ def render_template(
     intent: str,
     context: str,
     doc_title: str = "",
+    question: str = "",
 ) -> TemplateResult | None:
     tpl = TEMPLATES.get(intent)
     if tpl is None:
         return None
 
+    context = focus_context(question, context)
     slots: dict[str, str] = {}
     missing: list[str] = []
     for slot in tpl.slots:
@@ -130,9 +163,42 @@ def render_template(
     if missing:
         return TemplateResult(text="", slots=slots, missing=missing)
 
+    # 价格：按问题里的套餐从证据中摘对应分句，绝不拿别的套餐的数字
+    if tpl.intent == "price":
+        focused = focus_context(question, context)
+        m = re.search(
+            r"((?:USD|CNY|RMB|HKD|SGD|EUR|US\$|¥|￥|\$)\s?\d[\d,]*(?:\.\d+)?|\d[\d,]*(?:\.\d+)?\s*(?:元|美元|美金|欧元|港币|新元))",
+            focused,
+            re.IGNORECASE,
+        )
+        if m:
+            amount = re.sub(r"\s+", "", m.group(1))
+            unit = re.search(r"(每(?:个)?(?:用户|坐席)?每(?:月|年)|每月|每年|/\s*(?:用户|坐席)?\s*/\s*(?:月|年)|/\s*(?:月|年))", focused)
+            product = slots.get("product", "")
+            if not product:
+                product = re.sub(r"(?:套餐与|套餐|价格|报价|价目表|Pricing|Price).*$", "", doc_title, flags=re.IGNORECASE).strip()
+            tier = ""
+            for rx, label in (
+                (re.compile(r"专业版|Professional", re.I), "Professional"),
+                (re.compile(r"企业版|Enterprise", re.I), "Enterprise"),
+                (re.compile(r"标准版|Standard", re.I), "Standard"),
+                (re.compile(r"旗舰版|终极版|Ultimate", re.I), "Ultimate"),
+            ):
+                if rx.search(question):
+                    tier = label
+                    break
+            name = " ".join(x for x in (product, tier) if x) or "该产品"
+            if unit:
+                text = f"{name}：{unit.group(1)} {amount}。"
+            else:
+                text = f"{name}的价格为 {amount}。"
+            if re.search(r"年|annual", question, re.IGNORECASE) and re.search(r"每月|/\s*月", focused):
+                text += "按年付费另有折扣，准确年费我帮您转商务同事确认。"
+            return TemplateResult(text=text, slots=slots, missing=[])
+
     # 价格模板的产品名从文档标题兜底，但标题必须真的像产品名
     if "product" in slots and not slots["product"]:
-        title = re.sub(r"(价格|报价|价目表|Pricing|Price).*$", "", doc_title, flags=re.IGNORECASE).strip()
+        title = re.sub(r"(?:套餐与|套餐|价格|报价|价目表|Pricing|Price).*$", "", doc_title, flags=re.IGNORECASE).strip()
         if not title:
             return TemplateResult(text="", slots=slots, missing=["product"])
         slots["product"] = title

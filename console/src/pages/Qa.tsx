@@ -9,6 +9,7 @@ import {
   Popconfirm,
   Select,
   Space,
+  Switch,
   Tag,
   Typography,
   Alert,
@@ -67,11 +68,12 @@ export default function Qa() {
   const [embedProvider, setEmbedProvider] = useState('dashscope');
   const [embedModel, setEmbedModel] = useState('text-embedding-v3');
   const [embedKey, setEmbedKey] = useState('');
-  const [rerankProvider, setRerankProvider] = useState('dashscope');
+  const [rerankProvider, setRerankProvider] = useState('llm');
   const [rerankModel, setRerankModel] = useState('gte-rerank-v2');
   const [rerankKey, setRerankKey] = useState('');
   const [providers, setProviders] = useState<any>(null);
   const [savingProviders, setSavingProviders] = useState(false);
+  const [expandQuery, setExpandQuery] = useState(true);
   const [zoho, setZoho] = useState({
     dc: 'com',
     sources: 'desk_kb,crm_solutions,crm_products',
@@ -83,6 +85,8 @@ export default function Qa() {
   });
   const [sync, setSync] = useState<any>(null);
   const [syncing, setSyncing] = useState(false);
+  const [redirectUri, setRedirectUri] = useState('http://localhost:8100/sync/zoho/callback');
+  const [zohoCfg, setZohoCfg] = useState<any>(null);
 
   const loadModels = () =>
     fetch(`${BRAIN}/models`)
@@ -103,8 +107,9 @@ export default function Qa() {
         if (j.config) {
           setEmbedProvider(j.config.embed_provider || 'dashscope');
           setEmbedModel(j.config.embed_model || 'text-embedding-v3');
-          setRerankProvider(j.config.rerank_provider || 'dashscope');
+          setRerankProvider(j.config.rerank_provider || 'llm');
           setRerankModel(j.config.rerank_model || 'gte-rerank-v2');
+          setExpandQuery(j.config.expand_query !== false);
         }
       })
       .catch(() => undefined);
@@ -118,10 +123,46 @@ export default function Qa() {
       })
       .catch(() => undefined);
 
+  const loadZohoCfg = () =>
+    fetch(`${BRAIN}/sync/zoho/config`)
+      .then((r) => r.json())
+      .then((j) => {
+        setZohoCfg(j);
+        if (j.redirect_uri) setRedirectUri(j.redirect_uri);
+        setZoho((z) => ({
+          ...z,
+          dc: j.dc || z.dc,
+          client_id: j.client_id || z.client_id,
+          org_id: j.org_id || z.org_id,
+        }));
+      })
+      .catch(() => undefined);
+
+  const openZohoAuth = async () => {
+    try {
+      const r = await fetch(`${BRAIN}/sync/zoho/auth-url`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          dc: zoho.dc,
+          client_id: zoho.client_id,
+          client_secret: zoho.client_secret,
+          redirect_uri: redirectUri,
+        }),
+      });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.detail || '生成授权链接失败');
+      window.open(j.url, '_blank');
+    } catch (e: any) {
+      message.error(String(e.message || e));
+    }
+  };
+
   useEffect(() => {
     loadModels();
     loadProviders();
     loadSync();
+    loadZohoCfg();
     const t = setInterval(() => {
       loadProviders();
       loadSync();
@@ -137,6 +178,7 @@ export default function Qa() {
         embed_model: embedModel,
         rerank_provider: rerankProvider,
         rerank_model: rerankModel,
+        expand_query: expandQuery,
       };
       if (embedKey) payload.embed_api_key = embedKey;
       if (rerankKey) payload.rerank_api_key = rerankKey;
@@ -357,6 +399,17 @@ export default function Qa() {
               />
               {provider !== 'static' && (
                 <>
+                  <Space wrap size={6}>
+                    <Button size="small" onClick={() => { setProvider('compatible'); setBaseUrl('https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1'); setModel('deepseek-v4.1-flash'); }}>
+                      阿里云 Token Plan
+                    </Button>
+                    <Button size="small" onClick={() => { setProvider('compatible'); setBaseUrl('https://dashscope.aliyuncs.com/compatible-mode/v1'); setModel('qwen-plus'); }}>
+                      百炼
+                    </Button>
+                    <Button size="small" onClick={() => { setProvider('compatible'); setBaseUrl('https://api.deepseek.com/v1'); setModel('deepseek-chat'); }}>
+                      DeepSeek
+                    </Button>
+                  </Space>
                   <Input
                     value={baseUrl}
                     onChange={(e) => setBaseUrl(e.target.value)}
@@ -370,13 +423,13 @@ export default function Qa() {
                   <Input.Password
                     value={apiKey}
                     onChange={(e) => setApiKey(e.target.value)}
-                    placeholder="API Key（只存在当前进程内存）"
+                    placeholder="API Key（会保存到本机 kb/data/providers.json）"
                   />
                 </>
               )}
               <Button type="primary" block onClick={applyModel}>应用模型</Button>
               <div className="text-sub" style={{ fontSize: 11 }}>
-                说明：不填 Key 时仅「内置提取式」可用；切换只影响当前 Brain 进程，重启恢复环境变量配置。
+                说明：不填 Key 时仅「内置提取式」可用；保存后会自动重建重排/改写（都复用同一个模型）。
               </div>
             </Space>
           </Card>
@@ -433,6 +486,7 @@ export default function Qa() {
                 onChange={setRerankProvider}
                 style={{ width: '100%' }}
                 options={[
+                  { value: 'llm', label: 'Rerank · 用当前对话模型重排（无需额外 Key，推荐）' },
                   { value: 'dashscope', label: 'Rerank · 百炼（gte-rerank-v2）' },
                   { value: 'siliconflow', label: 'Rerank · SiliconFlow（bge-reranker-v2-m3）' },
                   { value: 'compatible', label: 'Rerank · 其他兼容接口' },
@@ -449,6 +503,13 @@ export default function Qa() {
                   />
                 </>
               )}
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <span style={{ fontSize: 12 }}>口语问法自动改写（专业版→Professional 等）</span>
+                <Switch checked={expandQuery} onChange={setExpandQuery} />
+              </div>
+              <div className="text-sub" style={{ fontSize: 11 }}>
+                当前重排：{providers?.rerank?.provider === 'llm' ? `对话模型（${providers?.rerank?.model || '未配置'}）` : (providers?.rerank?.provider || '未配置')}
+              </div>
               <Button type="primary" block loading={savingProviders} onClick={saveProviders}>
                 保存并重建向量
               </Button>
@@ -492,6 +553,18 @@ export default function Qa() {
               <Input.Password value={zoho.client_secret} onChange={(e) => setZoho((z) => ({ ...z, client_secret: e.target.value }))} placeholder="Zoho Client Secret" />
               <Input.Password value={zoho.refresh_token} onChange={(e) => setZoho((z) => ({ ...z, refresh_token: e.target.value }))} placeholder="Zoho Refresh Token" />
               <Input value={zoho.org_id} onChange={(e) => setZoho((z) => ({ ...z, org_id: e.target.value }))} placeholder="Desk Org ID" />
+              <Input
+                value={redirectUri}
+                onChange={(e) => setRedirectUri(e.target.value)}
+                placeholder="OAuth Redirect URI（必须与 Zoho API Console 完全一致）"
+              />
+              <Space wrap>
+                <Button onClick={openZohoAuth}>① 打开 Zoho 授权页</Button>
+                <Tag color={zohoCfg?.has_refresh ? 'green' : 'default'}>
+                  {zohoCfg?.has_refresh ? '已授权' : '未授权'}
+                </Tag>
+                <span className="text-sub" style={{ fontSize: 11 }}>授权成功会自动回填 refresh_token</span>
+              </Space>
               <Button type="primary" block loading={syncing} onClick={startSync}>
                 开始同步 Zoho 知识
               </Button>

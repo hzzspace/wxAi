@@ -45,7 +45,7 @@ class ProviderConfig:
     embed_api_key: str = ""
     embed_model: str = "text-embedding-v3"
 
-    rerank_provider: str = "dashscope"  # dashscope / siliconflow / compatible / none
+    rerank_provider: str = "llm"  # llm / dashscope / siliconflow / compatible / none
     rerank_base_url: str = ""
     rerank_api_key: str = ""
     rerank_model: str = "gte-rerank-v2"
@@ -54,6 +54,8 @@ class ProviderConfig:
     llm_base_url: str = ""
     llm_api_key: str = ""
     llm_model: str = ""
+
+    expand_query: bool = True  # 检索前用规则 + LLM 改写问题（显著提升口语命中率）
 
     @classmethod
     def load(cls) -> "ProviderConfig":
@@ -200,10 +202,88 @@ def build_embedder(cfg: ProviderConfig) -> OpenAIEmbedder | None:
     return OpenAIEmbedder(base, cfg.embed_api_key, model)
 
 
-def build_reranker(cfg: ProviderConfig):
+class LLMReranker:
+    """用对话模型做 listwise 重排（无需 rerank API）。
+
+    客户问题多、问法口语化时，词面分容易把「相邻套餐」排到第一。
+    让模型直接判断「这条资料能否回答这个问题」，比 BM25 稳得多。
+    失败时自动降级为词面重排，不阻断问答。
+    """
+
+    PROMPT = (
+        "你是知识库重排器。判断每条资料能否直接回答客户问题。\n"
+        "评分标准：1.0=直接给出答案；0.6=相关但需推断；0.2=同主题但答非所问；0=无关。\n"
+        "注意区分产品（Desk/CRM/Books 等）和套餐（Express/Standard/Professional/Enterprise）。\n"
+        "只输出 JSON 数组，不要解释：[[1,0.95],[2,0.10]]"
+    )
+
+    def __init__(self, generator, max_docs: int = 8, max_chars: int = 260):
+        import copy
+
+        # 推理模型会把 max_tokens 花在 reasoning 上，导致 content 为空
+        try:
+            gen = copy.copy(generator)
+            gen.max_tokens = max(int(getattr(gen, "max_tokens", 400)), 2000)
+        except Exception:  # noqa: BLE001
+            gen = generator
+        self.generator = gen
+        self.max_docs = max_docs
+        self.max_chars = max_chars
+
+    def _parse(self, raw: str) -> list[tuple[int, float]]:
+        start, end = raw.find("["), raw.rfind("]")
+        if start < 0 or end <= start:
+            raise ValueError("no json array")
+        data = json.loads(raw[start : end + 1])
+        if isinstance(data, dict):
+            data = data.get("scores") or data.get("results") or []
+        out: list[tuple[int, float]] = []
+        for row in data:
+            if isinstance(row, (list, tuple)) and len(row) >= 2:
+                out.append((int(row[0]), float(row[1])))
+            elif isinstance(row, dict):
+                idx = row.get("i", row.get("index", row.get("id")))
+                score = row.get("s", row.get("score"))
+                if idx is not None and score is not None:
+                    out.append((int(idx), float(score)))
+        if not out:
+            raise ValueError("empty scores")
+        return out
+
+    def rerank(self, query: str, docs: Sequence) -> list[float]:
+        from .retrieve import LexicalReranker
+
+        docs = list(docs)
+        if not docs:
+            return []
+        head = docs[: self.max_docs]
+        blocks = "\n\n".join(
+            f"[{i + 1}] {getattr(d, 'title', '') or ''}\n{getattr(d, 'text', '')[: self.max_chars]}"
+            for i, d in enumerate(head)
+        )
+        try:
+            raw = self.generator.generate(self.PROMPT, f"客户问题：{query}\n\n资料：\n{blocks}")
+            pairs = self._parse(raw)
+            scores = [0.0] * len(docs)
+            for idx, score in pairs:
+                if 1 <= idx <= len(head):
+                    scores[idx - 1] = max(0.0, min(1.0, score))
+            if not any(scores):
+                raise ValueError("all zero")
+            return scores
+        except Exception as exc:  # noqa: BLE001
+            log.info("LLM 重排失败，降级词面重排：%s", exc)
+            return LexicalReranker().rerank(query, docs)
+
+
+def build_reranker(cfg: ProviderConfig, generator=None):
+    provider = (cfg.rerank_provider or "none").lower()
+    if provider == "llm":
+        if (cfg.llm_provider or "static").lower() in ("", "static"):
+            return None
+        return LLMReranker(generator or build_generator(cfg))
     if not cfg.rerank_ready():
         return None
-    provider = cfg.rerank_provider.lower()
     if provider == "dashscope":
         return ApiReranker("dashscope", cfg.rerank_base_url or DASHSCOPE_RERANK, cfg.rerank_api_key, cfg.rerank_model or "gte-rerank-v2")
     if provider == "siliconflow":

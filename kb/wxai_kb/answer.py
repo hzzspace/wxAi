@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Protocol, Sequence
@@ -95,7 +95,7 @@ class IntentRouter:
         r"转人工|找人工|人工客服|scam|fraud|lawyer|sue|complaint)",
         re.IGNORECASE,
     )
-    REFUND = re.compile(r"(退款|退钱|退费|refund|money\s+back)", re.IGNORECASE)
+    REFUND = re.compile(r"(退款|退钱|退费|能退|退多少|退货|申请退|refund|money\s+back)", re.IGNORECASE)
     PRICE = re.compile(r"(价格|多少钱|报价|费用|年费|订阅费|pricing|price|cost|quote|license\s+fee)", re.IGNORECASE)
     SLA = re.compile(r"(时效|响应时间|多久|多长时间|几个工作日|SLA|response\s+time|how\s+long)", re.IGNORECASE)
     WARRANTY = re.compile(r"(保修|质保|warranty|序列号|serial)", re.IGNORECASE)
@@ -264,6 +264,31 @@ def _split_sentences(text: str) -> list[str]:
     return [p.strip(" -•\t") for p in parts if len(p.strip(" -•\t")) >= 8]
 
 
+# 问「专业版」时，只摘该套餐对应的分句，避免把四个套餐一起发出去。
+_TIER_RULES: list[tuple[re.Pattern[str], tuple[str, ...]]] = [
+    (re.compile(r"专业版|Professional", re.I), ("Professional", "专业版")),
+    (re.compile(r"企业版|Enterprise", re.I), ("Enterprise", "企业版")),
+    (re.compile(r"标准版|Standard", re.I), ("Standard", "标准版")),
+    (re.compile(r"免费版|Express|Free", re.I), ("Express", "免费", "Free")),
+    (re.compile(r"旗舰版|终极版|Ultimate", re.I), ("Ultimate", "旗舰", "终极")),
+]
+
+
+def _focus_clause(question: str, sentence: str) -> str:
+    """把「四套餐并列」的长句收敛到问题问到的那一档。"""
+    for rx, keys in _TIER_RULES:
+        if not rx.search(question):
+            continue
+        clauses = [c.strip() for c in re.split(r"[，,；;]", sentence) if c.strip()]
+        with_num = [c for c in clauses if any(k.lower() in c.lower() for k in keys) and re.search(r"\d", c)]
+        if with_num:
+            return with_num[0]
+        hit = [c for c in clauses if any(k.lower() in c.lower() for k in keys)]
+        if hit:
+            return hit[0]
+    return sentence
+
+
 def _query_units(query: str) -> set[str]:
     """中文字 + 英文词，用于抽取式打分（比 bigram 稳）。"""
     return {t for t in re.findall(r"[a-zA-Z0-9]{2,}|[\u4e00-\u9fff]", query.lower())}
@@ -282,6 +307,7 @@ def extractive_answer(
     best: tuple[float, str, RetrievedChunk] | None = None
     for rank, hit in enumerate(hits[:3]):
         for sent in _split_sentences(hit.text):
+            sent = _focus_clause(question, sent)
             units = _query_units(sent)
             if not units:
                 continue
@@ -313,6 +339,8 @@ class AnswerEngine:
         freshness_handoff_minutes: int = 120,
         ai_tag: bool = True,
         ai_tag_style: str = "suffix",
+        expander=None,
+        expand_below: float | None = None,
     ):
         self.retriever = retriever
         self.generator = generator
@@ -326,7 +354,64 @@ class AnswerEngine:
         self.freshness_handoff_minutes = freshness_handoff_minutes
         self.ai_tag = ai_tag
         self.ai_tag_style = ai_tag_style
+        self.expander = expander
+        # 只在「直接检索不够自信」时才改写，避免每个问题都多一次模型调用
+        default_below = max(min_evidence, 0.35) * 1.25
+        self.expand_below = round(expand_below if expand_below is not None else default_below, 2)
         self._tagged_convs: set[str] = set()
+
+    # ------------------------------------------------------------------ 检索
+    def _rerank(self, question: str, docs: list[RetrievedChunk]) -> list[RetrievedChunk]:
+        if not docs:
+            return []
+        reranker = getattr(self.retriever, "reranker", None)
+        if reranker is not None:
+            try:
+                scores = reranker.rerank(question, docs)
+                docs = [replace(d, score=float(s)) for d, s in zip(docs, scores)]
+            except Exception:  # noqa: BLE001
+                pass
+        docs.sort(key=lambda d: d.score, reverse=True)
+        return docs
+
+    def _search(self, question: str) -> list[RetrievedChunk]:
+        from .expand import RuleExpander
+
+        # 规则扩展零成本，先并进检索词；口语问法（专业版/时效/多少钱）直接命中
+        rules = getattr(self.expander, "rules", None) or RuleExpander()
+        rule_terms = ""
+        try:
+            rule_terms = rules.expand(question)
+        except Exception:  # noqa: BLE001
+            pass
+        depth = max(self.top_k * 2, 10)
+        q1 = f"{question} {rule_terms}".strip()
+        base = self.retriever.search(q1, k=depth, rerank=False)
+        docs = self._rerank(question, base)
+        if self.expander is None or (docs and docs[0].score >= self.expand_below):
+            return docs[: self.top_k]
+
+        # 还不自信时才让模型改写一次，再融合两路候选、统一重排
+        try:
+            expanded = self.expander.expand(question)
+        except Exception:  # noqa: BLE001
+            return docs[: self.top_k]
+        if not expanded.strip() or expanded.strip() == question.strip():
+            return docs[: self.top_k]
+
+        try:
+            more = self.retriever.search(expanded, k=depth, rerank=False)
+        except Exception:  # noqa: BLE001
+            return docs[: self.top_k]
+
+        merged: dict[str, RetrievedChunk] = {}
+        for doc in base:
+            merged[doc.id] = doc
+        for doc in more:
+            cur = merged.get(doc.id)
+            if cur is None or doc.score > cur.score:
+                merged[doc.id] = doc
+        return self._rerank(question, list(merged.values()))[: self.top_k]
 
     # ------------------------------------------------------------------ 主入口
     def answer(self, question: str, conv_id: str | None = None) -> AnswerResult:
@@ -360,7 +445,7 @@ class AnswerEngine:
                 tag=False,
             )
 
-        hits = self.retriever.search(question, k=self.top_k)
+        hits = self._search(question)
 
         # 产品实体隔离：问 CRM 时，不允许用 Desk 的文档来回答（反之亦然）
         entities = product_entities(question)
@@ -395,7 +480,7 @@ class AnswerEngine:
 
         # T1：模板槽位（价格/退款/时效/保修）
         if intent in TEMPLATES:
-            t1 = render_template(intent.value, evidence, doc_title=hits[0].title)
+            t1 = render_template(intent.value, evidence, doc_title=hits[0].title, question=question)
             if t1 and not t1.missing:
                 verdict1 = self.verifier.verify(question, t1.text, evidence)
             else:

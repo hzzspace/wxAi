@@ -35,8 +35,8 @@ class OpenAICompatGenerator:
         api_key: str | None = None,
         model: str = "gpt-4.1-mini",
         temperature: float = 0.1,
-        max_tokens: int = 400,
-        timeout: float = 30.0,
+        max_tokens: int = 1500,
+        timeout: float = 60.0,
     ):
         self.base_url = (base_url or os.environ.get("WXAI_LLM_BASE_URL", "https://api.openai.com/v1")).rstrip("/")
         self.api_key = api_key or os.environ.get("WXAI_LLM_API_KEY", "")

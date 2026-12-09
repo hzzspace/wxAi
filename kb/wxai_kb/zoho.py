@@ -122,6 +122,10 @@ class ZohoAuth:
         return f"{d['accounts']}/oauth/v2/auth?{urlencode(params)}"
 
     def exchange_code(self, code: str) -> str:
+        return str(self.exchange_code_payload(code)["access_token"])
+
+    def exchange_code_payload(self, code: str) -> dict:
+        """用授权码换 token，返回完整 payload（含 refresh_token）。"""
         import httpx
 
         d = self.cfg.domains()
@@ -141,7 +145,7 @@ class ZohoAuth:
         if "access_token" not in payload:
             raise RuntimeError(f"Zoho 换取 token 失败：{payload}")
         self._store(payload)
-        return payload["access_token"]
+        return payload
 
     def access_token(self, force: bool = False) -> str:
         if not force and self._token and time.time() < self._expires_at - 60:

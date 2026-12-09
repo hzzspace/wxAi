@@ -40,6 +40,25 @@ from wxai_kb.zoho import build_sample_chunks
 state: dict[str, Any] = {}
 log = logging.getLogger("wxai.kb")
 UPLOAD_FILE = Path(__file__).resolve().parent / "data" / "uploads.jsonl"
+ZOHO_FILE = Path(__file__).resolve().parent / "data" / "zoho.json"
+
+
+def _zoho_saved() -> dict:
+    try:
+        return json.loads(ZOHO_FILE.read_text("utf-8"))
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _zoho_save(data: dict) -> None:
+    ZOHO_FILE.parent.mkdir(parents=True, exist_ok=True)
+    ZOHO_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=1), "utf-8")
+    try:
+        import os as _os
+
+        _os.chmod(ZOHO_FILE, 0o600)
+    except OSError:
+        pass
 
 
 def _load_uploaded() -> list:
@@ -109,7 +128,9 @@ def reload(use_samples: bool = True) -> None:
     state["providers"] = providers
     state["use_samples"] = use_samples
 
-    retriever = HybridRetriever(reranker=build_reranker(providers) or LexicalReranker())
+    generator = build_generator(providers)
+    reranker = build_reranker(providers, generator) or LexicalReranker()
+    retriever = HybridRetriever(reranker=reranker)
     if use_samples:
         retriever.add_chunks(build_sample_chunks())
     retriever.add_chunks(_load_uploaded())
@@ -121,16 +142,30 @@ def reload(use_samples: bool = True) -> None:
         "base_url": providers.llm_base_url,
         "has_key": bool(providers.llm_api_key),
     }
+
+    expander = None
+    if providers.expand_query and (providers.llm_provider or "static").lower() not in ("", "static"):
+        from wxai_kb.expand import LLMExpander
+
+        expander = LLMExpander(generator)
+
     state["engine"] = AnswerEngine(
         retriever=retriever,
-        generator=build_generator(providers),
+        generator=generator,
         verifier=_build_verifier(),
         tools=MockZohoTools(),
         kb_synced_at=state["synced_at"],
         freshness_handoff_minutes=int(os.environ.get("WXAI_FRESHNESS_MINUTES", "1440")),
         ai_tag=os.environ.get("WXAI_AI_TAG", "1") != "0",
         min_evidence=float(os.environ.get("WXAI_MIN_EVIDENCE", "0.40")),
+        expander=expander,
     )
+    state["rerank"] = {
+        "provider": providers.rerank_provider,
+        "model": providers.rerank_model if providers.rerank_provider != "llm" else providers.llm_model,
+        "llm": providers.rerank_provider == "llm",
+        "expand": bool(expander),
+    }
 
     state["dense"] = None
     if providers.embed_ready():
@@ -356,12 +391,14 @@ def set_model(req: ModelRequest):
     state["engine"].generator = gen
     providers = state.get("providers") or ProviderConfig.load()
     providers.llm_provider = provider
-    providers.llm_base_url = req.base_url
+    providers.llm_base_url = req.base_url or ""
     if req.api_key:
         providers.llm_api_key = req.api_key
-    providers.llm_model = req.model
+    providers.llm_model = req.model or ""
     providers.save()
     state["providers"] = providers
+    # 切换模型后重排/改写也要跟着换（都复用同一个 generator）
+    reload(use_samples=bool(state.get("use_samples", False)))
     state["model"] = {
         "provider": provider,
         "model": req.model,
@@ -389,6 +426,7 @@ class ProvidersRequest(BaseModel):
     llm_base_url: str | None = None
     llm_api_key: str | None = None
     llm_model: str | None = None
+    expand_query: bool | None = None
 
 
 @app.get("/providers")
@@ -397,6 +435,7 @@ def get_providers():
     return {
         "config": cfg.masked(),
         "embedding": state.get("embedding", {"status": "disabled"}),
+        "rerank": state.get("rerank", {}),
         "chunks": len(getattr(state.get("retriever"), "_by_id", {})),
         "dense": getattr(state.get("dense"), "count", lambda: 0)(),
     }
@@ -434,15 +473,26 @@ def sync_zoho(req: ZohoSyncRequest):
         raise HTTPException(409, "同步进行中")
     from wxai_kb.zoho import ZohoConfig, ZohoSync
 
+    saved = _zoho_saved()
     cfg = ZohoConfig(
-        dc=req.dc,
-        client_id=req.client_id or os.environ.get("ZOHO_CLIENT_ID", ""),
-        client_secret=req.client_secret or os.environ.get("ZOHO_CLIENT_SECRET", ""),
-        refresh_token=req.refresh_token or os.environ.get("ZOHO_REFRESH_TOKEN", ""),
-        org_id=req.org_id or os.environ.get("ZOHO_DESK_ORG_ID", ""),
+        dc=req.dc or saved.get("dc", "com"),
+        client_id=req.client_id or saved.get("client_id") or os.environ.get("ZOHO_CLIENT_ID", ""),
+        client_secret=req.client_secret or saved.get("client_secret") or os.environ.get("ZOHO_CLIENT_SECRET", ""),
+        refresh_token=req.refresh_token or saved.get("refresh_token") or os.environ.get("ZOHO_REFRESH_TOKEN", ""),
+        org_id=req.org_id or saved.get("org_id") or os.environ.get("ZOHO_DESK_ORG_ID", ""),
     )
     if not (cfg.client_id and cfg.client_secret and cfg.refresh_token):
         raise HTTPException(400, "缺少 Zoho OAuth（client_id/client_secret/refresh_token）")
+    _zoho_save(
+        {
+            "dc": cfg.dc,
+            "client_id": cfg.client_id,
+            "client_secret": cfg.client_secret,
+            "refresh_token": cfg.refresh_token,
+            "org_id": cfg.org_id,
+            "redirect_uri": cfg.redirect_uri,
+        }
+    )
     sources = tuple(s.strip() for s in req.sources.split(",") if s.strip())
     state["sync"] = {"running": True, "startedAt": time.time(), "result": None}
 
@@ -478,3 +528,106 @@ def sync_zoho(req: ZohoSyncRequest):
 
     threading.Thread(target=_run, name="wxai-zoho-sync", daemon=True).start()
     return {"started": True}
+
+
+# ---------------------------------------------------------------------------
+# Zoho OAuth 向导：授权链接 -> 回调自动换 refresh_token
+# ---------------------------------------------------------------------------
+
+
+class ZohoAuthUrlRequest(BaseModel):
+    dc: str = "com"
+    client_id: str = ""
+    client_secret: str = ""
+    redirect_uri: str = "http://localhost:8100/sync/zoho/callback"
+
+
+@app.get("/sync/zoho/config")
+def zoho_config():
+    saved = _zoho_saved()
+    return {
+        "dc": saved.get("dc", "com"),
+        "client_id": saved.get("client_id", ""),
+        "org_id": saved.get("org_id", ""),
+        "redirect_uri": saved.get("redirect_uri", "http://localhost:8100/sync/zoho/callback"),
+        "has_secret": bool(saved.get("client_secret")),
+        "has_refresh": bool(saved.get("refresh_token")),
+    }
+
+
+@app.post("/sync/zoho/auth-url")
+def zoho_auth_url(req: ZohoAuthUrlRequest):
+    from wxai_kb.zoho import ZohoAuth, ZohoConfig
+
+    saved = _zoho_saved()
+    cfg = ZohoConfig(
+        dc=req.dc or saved.get("dc", "com"),
+        client_id=req.client_id or saved.get("client_id", ""),
+        client_secret=req.client_secret or saved.get("client_secret", ""),
+        redirect_uri=req.redirect_uri or saved.get("redirect_uri", ""),
+    )
+    if not (cfg.client_id and cfg.client_secret):
+        raise HTTPException(400, "先填 Client ID / Client Secret")
+    _zoho_save({**saved, "dc": cfg.dc, "client_id": cfg.client_id, "client_secret": cfg.client_secret, "redirect_uri": cfg.redirect_uri})
+    return {"url": ZohoAuth(cfg).authorization_url(state="wxai")}
+
+
+@app.get("/sync/zoho/callback")
+def zoho_callback(code: str = "", error: str = ""):
+    from fastapi.responses import HTMLResponse
+    from wxai_kb.zoho import ZohoAuth, ZohoConfig
+
+    if error or not code:
+        return HTMLResponse(f"<h3>授权失败</h3><p>{error or '缺少 code'}</p>", status_code=400)
+    saved = _zoho_saved()
+    cfg = ZohoConfig(
+        dc=saved.get("dc", "com"),
+        client_id=saved.get("client_id", ""),
+        client_secret=saved.get("client_secret", ""),
+        redirect_uri=saved.get("redirect_uri", "http://localhost:8100/sync/zoho/callback"),
+    )
+    try:
+        payload = ZohoAuth(cfg).exchange_code_payload(code)
+    except Exception as exc:  # noqa: BLE001
+        return HTMLResponse(f"<h3>换取 token 失败</h3><p>{exc}</p>", status_code=400)
+    refresh = payload.get("refresh_token", "")
+    if refresh:
+        _zoho_save({**saved, "refresh_token": refresh})
+    return HTMLResponse(
+        "<h3>Zoho 授权成功</h3><p>可以关闭此页面，回到控制台点击「开始同步 Zoho 知识」。</p>"
+        + ("" if refresh else "<p>未返回 refresh_token，请确认 access_type=offline 且使用了 prompt=consent。</p>")
+    )
+
+
+class ZohoTokenRequest(BaseModel):
+    dc: str = "com"
+    client_id: str = ""
+    client_secret: str = ""
+    redirect_uri: str = "http://localhost:8100/sync/zoho/callback"
+    code: str = ""
+
+
+@app.post("/sync/zoho/token")
+def zoho_token(req: ZohoTokenRequest):
+    from wxai_kb.zoho import ZohoAuth, ZohoConfig
+
+    saved = _zoho_saved()
+    cfg = ZohoConfig(
+        dc=req.dc or saved.get("dc", "com"),
+        client_id=req.client_id or saved.get("client_id", ""),
+        client_secret=req.client_secret or saved.get("client_secret", ""),
+        redirect_uri=req.redirect_uri or saved.get("redirect_uri", ""),
+    )
+    payload = ZohoAuth(cfg).exchange_code_payload(req.code.strip())
+    refresh = payload.get("refresh_token", "")
+    _zoho_save(
+        {
+            **saved,
+            "dc": cfg.dc,
+            "client_id": cfg.client_id,
+            "client_secret": cfg.client_secret,
+            "redirect_uri": cfg.redirect_uri,
+            "refresh_token": refresh or saved.get("refresh_token", ""),
+        }
+    )
+    return {"ok": True, "hasRefresh": bool(refresh or saved.get("refresh_token"))}

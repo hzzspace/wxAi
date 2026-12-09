@@ -556,3 +556,56 @@ wxAi 执行层（ESP32 粘贴+@+发送）
 - [ ] 自动答复率 ≥ 60%，转人工率 10%~25%
 - [ ] 每条回答可查到 citations
 - [ ] 每周知识缺口报告
+
+---
+
+## 16. 已落地实现（2026-12）
+
+### 16.1 控制台操作入口
+
+`http://localhost:5173/qa`：
+
+- **模型**：内置提取式 / OpenAI 兼容 / OpenAI / Anthropic；带「阿里云 Token Plan」「百炼」「DeepSeek」一键预设。
+- **检索增强**：Embedding（百炼 / SiliconFlow / OpenAI / 兼容 / 关闭）、Rerank（对话模型 / 百炼 / SiliconFlow / 兼容 / 关闭）、口语改写开关。
+- **Zoho 知识同步**：选数据中心 → 填 Client ID/Secret → 打开授权页 → 回调自动保存 refresh_token → 开始同步。
+- **上传知识库**：txt / md / jsonl / csv，按语义分块后立即参与检索。
+- **问答测试**：展示决策、层级、证据分、引用与耗时，与群里回复共用同一引擎。
+
+### 16.2 阿里云 Token Plan（sk-sp-）实测
+
+| 项 | 结论 |
+|---|---|
+| Base URL | `https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1` |
+| 可用模型 | `deepseek-v4.1-flash`、`qwen3.7-plus`、`qwen3.8-flash`、`glm-5.2`、`auto` 等 |
+| 不可用 | `/embeddings`、`/rerank`（Token Plan 只含对话/多模态） |
+| 推荐 | 生成 + 重排 + 改写统一用 `deepseek-v4.1-flash`（实测重排 2~3s，打分稳定） |
+
+注意：`sk-sp-` 是 Token Plan 专属 Key，只在上述 Base URL 生效；普通 `sk-` 百炼 Key 才走 `dashscope.aliyuncs.com`，两者不能混用。
+
+### 16.3 没有 embedding 时的准确率方案
+
+Token Plan 不提供向量模型，因此默认走：
+
+```
+规则同义词扩展（专业版→Professional、时效→SLA、多少钱→price）
+   → BM25 稀疏检索
+   → 对话模型 listwise 重排（0~1 相关性）
+   → 证据不足才触发 LLM 二次改写 + 融合重排
+   → T1 模板（按套餐收窄分句）/ T2 抽取 / T3 受控生成
+   → 数字/实体护栏 → 不通过转人工
+```
+
+实测 10 篇 Zoho 风格文档、9 个口语问题：8 答对且引用正确，1 个无证据问题正确弃答。
+
+如需向量召回，再填百炼/SiliconFlow 的普通 Key（与 Token Plan 分开），保存后后台自动重建索引，BM25+向量走 RRF 融合。
+
+### 16.4 Zoho OAuth 向导
+
+1. 在 Zoho API Console 创建 Self Client / Server-based Application，重定向 URI 填
+   `http://localhost:8100/sync/zoho/callback`。
+2. 控制台填 Client ID / Secret → 点「打开 Zoho 授权页」。
+3. 授权后浏览器回到 `localhost:8100/sync/zoho/callback`，refresh_token 自动落盘到 `kb/data/zoho.json`（gitignore，0600）。
+4. 回到控制台点「开始同步」；`.com` 与 `.com.cn` 是两套数据，需要分别授权、分别同步。
+
+申请 OAuth 时的 scope 已在服务端固定为：
+`Desk.basic.READ, Desk.articles.READ, ZohoCRM.modules.READ, ZohoCRM.settings.READ`。

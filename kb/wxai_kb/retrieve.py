@@ -270,7 +270,7 @@ class HybridRetriever:
             self.dense.upsert(chunks)
 
     # -- 检索 ---------------------------------------------------------------
-    def search(self, query: str, k: int = 5, min_score: float = 0.0) -> list[RetrievedChunk]:
+    def search(self, query: str, k: int = 5, min_score: float = 0.0, rerank: bool = True) -> list[RetrievedChunk]:
         if not self._by_id:
             return []
         cand = self.candidate_k
@@ -302,7 +302,7 @@ class HybridRetriever:
                 continue
             docs.append(replace(base, score=score))
 
-        if self.reranker is not None:
+        if self.reranker is not None and rerank:
             try:
                 scores = self.reranker.rerank(query, docs)
                 docs = [replace(d, score=float(s)) for d, s in zip(docs, scores)]
