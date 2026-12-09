@@ -16,6 +16,17 @@ export default function FrameView({ device }: { device: string }) {
       ws.binaryType = 'blob';
       let decoding = false;
       let pending: Blob | null = null;
+      let slow = 0;
+
+      const parse = async (blob: Blob): Promise<{ img: Blob; ts: number }> => {
+        if (blob.size < 12) return { img: blob, ts: 0 };
+        const head = new Uint8Array(await blob.slice(0, 12).arrayBuffer());
+        if (head[0] === 0x57 && head[1] === 0x58 && head[2] === 0x50 && head[3] === 0x31) {
+          const dv = new DataView(head.buffer);
+          return { img: blob.slice(12), ts: Number(dv.getBigUint64(4, true)) };
+        }
+        return { img: blob, ts: 0 };
+      };
 
       const draw = async (blob: Blob) => {
         try {
@@ -41,7 +52,23 @@ export default function FrameView({ device }: { device: string }) {
           while (alive && pending) {
             const blob = pending;
             pending = null;
-            await draw(blob);
+            const { img, ts } = await parse(blob);
+            if (ts && Date.now() - ts > 1500) {
+              // 显示链路已经积压：丢弃旧帧；连续积压就重连，直接从最新帧开始
+              slow += 1;
+              if (slow >= 3) {
+                slow = 0;
+                try {
+                  ws?.close();
+                } catch {
+                  /* noop */
+                }
+                return;
+              }
+              continue;
+            }
+            slow = 0;
+            await draw(img);
           }
         } finally {
           decoding = false;

@@ -14,9 +14,12 @@
 
 from __future__ import annotations
 
+import json
 import os
+import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
@@ -30,6 +33,32 @@ from wxai_kb.tools import MockZohoTools
 from wxai_kb.zoho import build_sample_chunks
 
 state: dict[str, Any] = {}
+UPLOAD_FILE = Path(__file__).resolve().parent / "data" / "uploads.jsonl"
+
+
+def _load_uploaded() -> list:
+    from wxai_kb.chunk import Chunk
+
+    out = []
+    if not UPLOAD_FILE.exists():
+        return out
+    try:
+        for line in UPLOAD_FILE.read_text("utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            d = json.loads(line)
+            out.append(Chunk(id=d["id"], text=d["text"], meta=d.get("meta", {})))
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def _append_uploaded(chunks) -> None:
+    UPLOAD_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with UPLOAD_FILE.open("a", encoding="utf-8") as f:
+        for c in chunks:
+            f.write(json.dumps({"id": c.id, "text": c.text, "meta": c.meta}, ensure_ascii=False) + "\n")
 
 
 def _build_generator():
@@ -68,8 +97,15 @@ def reload(use_samples: bool = True) -> None:
     retriever = HybridRetriever()
     if use_samples:
         retriever.add_chunks(build_sample_chunks())
+    retriever.add_chunks(_load_uploaded())
     state["retriever"] = retriever
     state["synced_at"] = datetime.now(timezone.utc)
+    state["model"] = {
+        "provider": os.environ.get("WXAI_LLM_PROVIDER", "static").lower() or "static",
+        "model": os.environ.get("WXAI_LLM_MODEL", ""),
+        "base_url": os.environ.get("WXAI_LLM_BASE_URL", ""),
+        "has_key": bool(os.environ.get("WXAI_LLM_API_KEY")),
+    }
     state["engine"] = AnswerEngine(
         retriever=retriever,
         generator=_build_generator(),
@@ -168,3 +204,102 @@ def ingest(req: IngestRequest):
     state["synced_at"] = datetime.now(timezone.utc)
     state["engine"].kb_synced_at = state["synced_at"]
     return {"ingested": len(chunks), "syncedAt": state["synced_at"].isoformat()}
+
+
+# ---------------------------------------------------------------------------
+# 控制台：问答测试 / 模型切换 / 知识库文件上传
+# ---------------------------------------------------------------------------
+
+
+class TextIngestRequest(BaseModel):
+    title: str = "上传文档"
+    text: str = Field(min_length=1)
+    source: str = "upload"
+    doc_id: str = ""
+
+
+@app.post("/ingest/text")
+def ingest_text(req: TextIngestRequest):
+    """把一段纯文本按语义边界切块后加入索引（控制台上传 txt/md 用）。"""
+    from wxai_kb.chunk import chunk_text
+
+    retriever: HybridRetriever = state["retriever"]
+    doc_id = req.doc_id.strip() or f"up_{uuid.uuid4().hex[:8]}"
+    meta = {"title": req.title or doc_id, "source": req.source or "upload", "url": ""}
+    chunks = chunk_text(req.text, doc_id, meta)
+    retriever.add_chunks(chunks)
+    _append_uploaded(chunks)
+    state["synced_at"] = datetime.now(timezone.utc)
+    state["engine"].kb_synced_at = state["synced_at"]
+    return {
+        "ingested": len(chunks),
+        "docId": doc_id,
+        "chunks": len(getattr(retriever, "_by_id", {})),
+        "syncedAt": state["synced_at"].isoformat(),
+    }
+
+
+@app.post("/kb/reset")
+def kb_reset():
+    """清空知识库（含已上传并持久化的文档）。"""
+    state["retriever"] = HybridRetriever()
+    state["engine"].retriever = state["retriever"]
+    try:
+        UPLOAD_FILE.unlink(missing_ok=True)
+    except OSError:
+        pass
+    state["synced_at"] = datetime.now(timezone.utc)
+    state["engine"].kb_synced_at = state["synced_at"]
+    return {"chunks": 0, "syncedAt": state["synced_at"].isoformat()}
+
+
+class ModelRequest(BaseModel):
+    provider: str = "static"  # static / openai / compatible / anthropic
+    base_url: str = ""
+    api_key: str = ""
+    model: str = ""
+
+
+@app.get("/models")
+def models():
+    cfg = dict(state.get("model") or {})
+    return {
+        "provider": cfg.get("provider", "static"),
+        "model": cfg.get("model", ""),
+        "baseUrl": cfg.get("base_url", ""),
+        "hasKey": bool(cfg.get("has_key")),
+        "chunks": len(getattr(state.get("retriever"), "_by_id", {})),
+        "syncedAt": state["synced_at"].isoformat() if state.get("synced_at") else None,
+        "available": [
+            {"id": "static", "label": "内置提取式（不调模型，最稳）"},
+            {"id": "compatible", "label": "OpenAI 兼容（DeepSeek/Ollama/vLLM）"},
+            {"id": "openai", "label": "OpenAI"},
+            {"id": "anthropic", "label": "Anthropic Claude"},
+        ],
+    }
+
+
+@app.post("/model")
+def set_model(req: ModelRequest):
+    provider = (req.provider or "static").lower()
+    if provider == "anthropic":
+        gen = AnthropicGenerator(
+            api_key=req.api_key or os.environ.get("WXAI_LLM_API_KEY", ""),
+            model=req.model or "claude-sonnet-4-5",
+        )
+    elif provider in {"openai", "compatible", "deepseek"}:
+        gen = OpenAICompatGenerator(
+            base_url=req.base_url or os.environ.get("WXAI_LLM_BASE_URL"),
+            api_key=req.api_key or os.environ.get("WXAI_LLM_API_KEY", ""),
+            model=req.model or "gpt-4.1-mini",
+        )
+    else:
+        gen = StaticGenerator("需要人工确认")
+    state["engine"].generator = gen
+    state["model"] = {
+        "provider": provider,
+        "model": req.model,
+        "base_url": req.base_url,
+        "has_key": bool(req.api_key or os.environ.get("WXAI_LLM_API_KEY")),
+    }
+    return {"provider": provider, "model": req.model, "baseUrl": req.base_url, "hasKey": state["model"]["has_key"]}

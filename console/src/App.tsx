@@ -6,6 +6,7 @@ import DeviceDetail from './pages/DeviceDetail';
 import Inspect from './pages/Inspect';
 import Groups from './pages/Groups';
 import Logs from './pages/Logs';
+import Qa from './pages/Qa';
 import Settings from './pages/Settings';
 
 export default function App() {
@@ -18,6 +19,7 @@ export default function App() {
         <Route path="/devices/:id" element={<DeviceDetail />} />
         <Route path="/inspect" element={<Inspect />} />
         <Route path="/groups" element={<Groups />} />
+        <Route path="/qa" element={<Qa />} />
         <Route path="/logs" element={<Logs />} />
         <Route path="/settings" element={<Settings />} />
         <Route path="*" element={<Navigate to="/overview" replace />} />

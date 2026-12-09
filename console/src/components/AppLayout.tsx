@@ -15,6 +15,7 @@ import {
   MenuFoldOutlined,
   MenuUnfoldOutlined,
   ThunderboltFilled,
+  BookOutlined,
 } from '@ant-design/icons';
 import { useUI } from '../store';
 
@@ -27,6 +28,7 @@ const items = [
   { key: '/devices', icon: <MobileOutlined />, label: '设备' },
   { key: '/inspect', icon: <ThunderboltOutlined />, label: '巡检队列' },
   { key: '/groups', icon: <TeamOutlined />, label: '监听群组' },
+  { key: '/qa', icon: <BookOutlined />, label: '知识库问答' },
   { key: '/logs', icon: <FileTextOutlined />, label: '日志' },
   { key: '/settings', icon: <SettingOutlined />, label: '系统设置' },
 ];

@@ -11,6 +11,7 @@ export default defineConfig({
     port: 5173,
     proxy: {
       '/api': { target: 'http://127.0.0.1:8000', changeOrigin: true },
+      '/brain': { target: 'http://127.0.0.1:8100', changeOrigin: true, rewrite: (p) => p.replace(/^\/brain/, '') },
       '/ws': { target: 'ws://127.0.0.1:8000', ws: true },
     },
   },

@@ -662,18 +662,22 @@ async def ios_frame_ws(ws: WebSocket):
 
 @app.websocket("/ws/ios/preview")
 async def ios_preview_ws(ws: WebSocket):
-    """控制台平滑预览：只推二进制 JPEG，队列只保留最新一帧。"""
+    """控制台平滑预览：只推二进制 JPEG，队列只保留最新一帧；带服务器时间戳用于测显示延迟。"""
     await ws.accept()
     device = ws.query_params.get("device", "iphone12")
     slot = _ios_slot(device)
     q: asyncio.Queue = asyncio.Queue(maxsize=1)
     slot.setdefault("subs", set()).add(q)
+
+    def pack(jpeg: bytes) -> bytes:
+        return b"WXP1" + struct.pack("<Q", int(time.time() * 1000)) + jpeg
+
     try:
         if slot.get("jpeg"):
-            await ws.send_bytes(slot["jpeg"])
+            await ws.send_bytes(pack(slot["jpeg"]))
         while True:
             jpeg = await q.get()
-            await ws.send_bytes(jpeg)
+            await ws.send_bytes(pack(jpeg))
     except (WebSocketDisconnect, RuntimeError):
         pass
     except Exception:  # noqa: BLE001

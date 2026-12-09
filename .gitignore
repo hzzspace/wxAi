@@ -28,6 +28,7 @@ agent-pc/config.json
 agent-pc/calibration.json
 agent-pc/groups.json
 agent-pc/profiles/calib_*.json
+kb/data/
 agent-pc/logs/
 runtime/
 agent-pc/artifacts/
