@@ -11,6 +11,7 @@ import base64
 import json
 import os
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -600,23 +601,35 @@ async def ios_frame_ws(ws: WebSocket):
     IOS_FRAME_CONNECTED = True
     try:
         while True:
-            raw = await ws.receive_text()
-            try:
-                msg = json.loads(raw)
-            except json.JSONDecodeError:
-                continue
-            if msg.get("type") != "frame":
-                continue
-            try:
-                jpeg = base64.b64decode(msg.get("jpeg", ""))
-            except (ValueError, TypeError):
-                continue
+            packet = await ws.receive()
+            if packet.get("type") == "websocket.disconnect":
+                break
+            jpeg = b""
+            meta: dict[str, Any] = {}
+            raw_bytes = packet.get("bytes")
+            if raw_bytes:
+                # 二进制帧：WXF1 + seq(u32) + ts(u64) + w(u32) + h(u32) + JPEG
+                if len(raw_bytes) > 24 and raw_bytes[:4] == b"WXF1":
+                    seq, ts, w, h = struct.unpack_from("<IQII", raw_bytes, 4)
+                    meta = {"seq": seq, "ts": ts, "width": w, "height": h}
+                    jpeg = raw_bytes[24:]
+            elif packet.get("text"):
+                try:
+                    msg = json.loads(packet["text"])
+                except json.JSONDecodeError:
+                    continue
+                if msg.get("type") != "frame":
+                    continue
+                try:
+                    jpeg = base64.b64decode(msg.get("jpeg", ""))
+                except (ValueError, TypeError):
+                    continue
+                meta = {
+                    key: msg.get(key)
+                    for key in ("seq", "ts", "width", "height", "cropX", "cropY", "cropW", "cropH", "note")
+                }
             if not jpeg:
                 continue
-            meta = {
-                key: msg.get(key)
-                for key in ("seq", "ts", "width", "height", "cropX", "cropY", "cropW", "cropH", "note")
-            }
             IOS_LATEST.clear()
             IOS_LATEST.update(
                 {"device": device, "jpeg": jpeg, "meta": meta, "receivedAt": time.time()}

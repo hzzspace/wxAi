@@ -16,9 +16,6 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var ws: WSClient?
     private var seq = 0
     private var lastSentAt: CFTimeInterval = 0
-    private var lastSigAt: CFTimeInterval = 0
-    private var lastSig: [UInt8]?
-    private var activeUntil: CFTimeInterval = 0
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         SharedConfig.registerDefaults()
@@ -41,27 +38,15 @@ final class SampleHandler: RPBroadcastSampleHandler {
         guard sampleBufferType == .video else { return }
 
         let now = CACurrentMediaTime()
-        // 固定帧率（低/中/高），不做空闲降频；默认高。
+        // 固定帧率，不做空闲降频：流畅优先。
         let maxFps = Double(min(max(1, SharedConfig.fps), 30))
-        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let exif = Self.exifOrientation(sampleBuffer)
-        let oriented = CIImage(cvPixelBuffer: pixelBuffer).oriented(forExifOrientation: exif)
-
-        // 变化检测：画面在动就按最高帧率，静止就降到 5fps，省 CPU/带宽。
-        if now - lastSigAt >= 1.0 / 15.0 {
-            lastSigAt = now
-            let sig = Self.signature(ciContext, oriented)
-            if Self.changed(sig, lastSig) {
-                lastSig = sig
-                activeUntil = now + 1.5
-            }
-        }
-        let targetFps = now < activeUntil ? maxFps : 5.0
-        guard now - lastSentAt >= 1.0 / targetFps else { return }
+        guard now - lastSentAt >= 1.0 / maxFps else { return }
         lastSentAt = now
 
         autoreleasepool {
-            let full = oriented
+            guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+            let exif = Self.exifOrientation(sampleBuffer)
+            let full = CIImage(cvPixelBuffer: pixelBuffer).oriented(forExifOrientation: exif)
             let extent = full.extent
             guard extent.width > 1, extent.height > 1 else { return }
 
@@ -75,7 +60,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 .cropped(to: rect)
                 .transformed(by: CGAffineTransform(translationX: -rect.minX, y: -rect.minY))
 
-            let maxW = CGFloat(min(SharedConfig.maxWidth, 720))
+            let maxW = CGFloat(min(SharedConfig.maxWidth, 600))
             if image.extent.width > maxW {
                 let scale = maxW / image.extent.width
                 image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
@@ -83,7 +68,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
             let outW = Int(image.extent.width.rounded())
             let outH = Int(image.extent.height.rounded())
 
-            let quality = min(SharedConfig.jpegQuality, 0.62)
+            let quality = min(SharedConfig.jpegQuality, 0.52)
             let key = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
             guard let jpeg = ciContext.jpegRepresentation(
                 of: image,
@@ -92,19 +77,24 @@ final class SampleHandler: RPBroadcastSampleHandler {
             ) else { return }
 
             seq += 1
-            let meta = FrameMeta(
-                device: SharedConfig.deviceName,
-                seq: seq,
-                ts: Int(Date().timeIntervalSince1970 * 1000),
-                width: outW,
-                height: outH,
-                crop: crop,
-                jpeg: jpeg
-            )
-            guard let data = try? JSONEncoder().encode(meta),
-                  let text = String(data: data, encoding: .utf8) else { return }
+            // 二进制帧：magic + seq(u32) + ts(u64) + w(u32) + h(u32) + JPEG
+            var packet = Data(capacity: jpeg.count + 24)
+            packet.append(contentsOf: Array("WXF1".utf8))
+            func put32(_ v: UInt32) {
+                var x = v.littleEndian
+                withUnsafeBytes(of: &x) { packet.append(contentsOf: $0) }
+            }
+            func put64(_ v: UInt64) {
+                var x = v.littleEndian
+                withUnsafeBytes(of: &x) { packet.append(contentsOf: $0) }
+            }
+            put32(UInt32(seq))
+            put64(UInt64(Date().timeIntervalSince1970 * 1000))
+            put32(UInt32(outW))
+            put32(UInt32(outH))
+            packet.append(jpeg)
 
-            ws?.send(text: text)
+            ws?.send(data: packet)
             SharedConfig.setStatus("frameAt", Date().timeIntervalSince1970)
             SharedConfig.setStatus("width", outW)
             SharedConfig.setStatus("height", outH)

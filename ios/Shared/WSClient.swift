@@ -55,6 +55,17 @@ final class WSClient {
         }
     }
 
+    func send(data: Data) {
+        queue.async { [weak self] in
+            guard let self, let task = self.task else { return }
+            task.send(.data(data)) { [weak self] error in
+                if let error {
+                    self?.onError?(error.localizedDescription)
+                }
+            }
+        }
+    }
+
     func disconnect() {
         queue.async { [weak self] in
             guard let self else { return }
