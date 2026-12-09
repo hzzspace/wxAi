@@ -29,6 +29,8 @@ if (-not $py) { throw "找不到 python，请修改脚本里的 `$py" }
 
 # 知识库新鲜度：超过 24 小时才强制转人工，避免测试期间全部 handoff
 $env:WXAI_FRESHNESS_MINUTES = "1440"
+# 生产/自建知识库：不加载内置 Zoho 样例，只用自己的上传文档
+$env:WXAI_KB_SAMPLES = "0"
 
 function Test-Port([int]$port) {
     return [bool](Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)

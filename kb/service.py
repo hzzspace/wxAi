@@ -120,7 +120,7 @@ def reload(use_samples: bool = True) -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    reload(use_samples=True)
+    reload(use_samples=os.environ.get("WXAI_KB_SAMPLES", "1") != "0")
     yield
 
 
