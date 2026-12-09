@@ -70,7 +70,7 @@ export default function PointerCalib({ device, frameSrc }: { device: string; fra
   const nudge = (sx: number, sy: number) =>
     post('nudge', { dx: sx * step, dy: sy * step }).catch((e) => message.error(String(e.message || e)));
 
-  const home = () => post('home').then(() => message.success('已归位到左上角')).catch((e) => message.error(String(e.message || e)));
+  const home = () => post('home').then(() => message.success('已归位到右上角')).catch((e) => message.error(String(e.message || e)));
 
   const clickTest = () => post('click').catch((e) => message.error(String(e.message || e)));
 
@@ -115,11 +115,12 @@ export default function PointerCalib({ device, frameSrc }: { device: string; fra
   };
 
   const has = (n: string) => anchors.some((a) => a.name === n);
+  const inputReady = has('inputOpen') || has('chatInput');
+  const mentionReady = inputReady && has('mentionSearch') && has('mentionFirst');
   const h = imgRef.current?.naturalHeight || 1384;
   const ys = anchors.map((a) => a.py);
   const quoteReady =
-    has('mentionSearch') && has('mentionFirst') && has('chatInput') && ys.length > 0 &&
-    Math.min(...ys) < h * 0.4 && Math.max(...ys) > h * 0.6;
+    mentionReady && ys.length > 0 && Math.min(...ys) < h * 0.4 && Math.max(...ys) > h * 0.6;
 
   return (
     <div style={{ display: 'grid', gridTemplateColumns: 'minmax(260px, 340px) minmax(320px, 1fr)', gap: 16 }}>
@@ -145,7 +146,7 @@ export default function PointerCalib({ device, frameSrc }: { device: string; fra
             <Button size="small" icon={<ReloadOutlined />} onClick={load}>刷新</Button>
           </Space>
           <Space wrap style={{ marginBottom: 12 }}>
-            <Button onClick={home} disabled={busy}>归位（左上角）</Button>
+            <Button onClick={home} disabled={busy}>归位（右上角）</Button>
             <Button onClick={clickTest} disabled={busy}>单击测试</Button>
             <span className="text-sub">步长</span>
             <InputNumber min={1} max={64} value={step} onChange={(v) => setStep(Number(v) || 8)} style={{ width: 70 }} />
@@ -172,12 +173,13 @@ export default function PointerCalib({ device, frameSrc }: { device: string; fra
             <Button type="primary" icon={<SaveOutlined />} onClick={record} disabled={busy || (!px && !py)}>记录锚点</Button>
           </Space>
           <div className="text-sub" style={{ marginTop: 8 }}>
-            真实 @ 需要 <b>chatInput</b>（主输入框）、<b>mentionSearch</b>（面板搜索框）、<b>mentionFirst</b>（第一个结果）；
-            引用还需要锚点上下分布（上、下各至少一个）。
+            必记：<b>inputClosed</b>（键盘未弹出时输入框）、<b>inputOpen</b>（键盘弹出后输入框）、
+            <b>mentionSearch</b>（@ 面板搜索框）、<b>mentionFirst</b>（第一个结果）；
+            自动进群/引用还需 <b>chatBack</b>，且锚点上下分布。
           </div>
           <Space style={{ marginTop: 8 }} wrap>
-            <Tag color={has('mentionSearch') && has('mentionFirst') && has('chatInput') ? 'green' : 'orange'}>
-              {has('mentionSearch') && has('mentionFirst') && has('chatInput') ? '反@ 锚点就绪' : '反@ 缺 chatInput/Search/First'}
+            <Tag color={mentionReady ? 'green' : 'orange'}>
+              {mentionReady ? '反@ 锚点就绪' : '反@ 缺 inputOpen/Search/First'}
             </Tag>
             <Tag color={quoteReady ? 'green' : 'orange'}>{quoteReady ? '引用 映射就绪' : '引用 映射不足'}</Tag>
           </Space>

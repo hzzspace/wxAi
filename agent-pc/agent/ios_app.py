@@ -90,6 +90,9 @@ class IosSession:
         self._calib = None
         self._calib_mtime = -1.0
         self._typed_partial = False
+        self._chat_sig = None
+        self._chat_cache_lines: list[ChatLine] = []
+        self._mention_cache: dict[str, tuple[int, int, float]] = {}
 
     # ------------------------------------------------------------- 指针校准
     def _calib_path(self) -> Path:
@@ -185,17 +188,22 @@ class IosSession:
         except Exception:  # noqa: BLE001
             return 0
 
-    def _ensure_keyboard(self) -> bool:
-        """键盘没弹出来时，用校准过的输入框锚点点一下，再等扩展连上。"""
+    def prepare(self) -> bool:
+        """确保聊天页键盘已弹出：点一下「键盘未弹出时的输入框」固定锚点。"""
         if self._kb_clients() > 0:
             return True
-        if not self._tap_anchor("chatInput"):
+        a = self._anchor("inputClosed") or self._anchor("chatInput")
+        if not a:
             return False
+        self._tap_counts(a.dx, a.dy)
         for _ in range(6):
             time.sleep(0.35)
             if self._kb_clients() > 0:
                 return True
         return False
+
+    def _ensure_keyboard(self) -> bool:
+        return self.prepare()
 
     # ------------------------------------------------------------- 反 @ / 引用
     def _ocr_region(self, frame, y0: float, y1: float):
@@ -215,7 +223,7 @@ class IosSession:
     def _can_quote(self) -> bool:
         """引用要点到屏幕中部的消息：锚点必须上下都有，否则映射不可信。"""
         c = self._calib_obj()
-        if not c.anchors or self._anchor("chatInput") is None:
+        if not c.anchors or (self._anchor("chatInput") is None and self._anchor("inputOpen") is None):
             return False
         h = float(c.height or 1384)
         ys = [a.py for a in c.anchors]
@@ -228,15 +236,18 @@ class IosSession:
         """
         search_anchor = self._anchor("mentionSearch")
         first_anchor = self._anchor("mentionFirst")
-        if not search_anchor or not first_anchor or not self._anchor("chatInput"):
-            log.warning("未校准反@锚点 chatInput / mentionSearch / mentionFirst，跳过真实 @")
+        if not search_anchor or not first_anchor or (not self._anchor("chatInput") and not self._anchor("inputOpen")):
+            log.warning("未校准反@锚点 inputOpen/chatInput / mentionSearch / mentionFirst，跳过真实 @")
             return None
         if self._insert("@") <= 0:
             return None
         self._typed_partial = True
         time.sleep(0.6)
         frame = self.fresh_frame()
-        panel = self._ocr_region(frame, 0.40, 0.98)
+        h = float(frame.height or 1384)
+        y0 = max(0.0, (search_anchor.py - 70) / h)
+        y1 = min(1.0, (search_anchor.py + 70) / h)
+        panel = self._ocr_region(frame, y0, y1)
         search = next(((t, r) for t, r in panel if "搜索" in t and len(t) <= 6), None)
         if search is None:
             log.warning("输入 @ 后没检测到提醒人搜索框，放弃真实 @")
@@ -248,20 +259,30 @@ class IosSession:
         if sender:
             self._insert(sender)
             time.sleep(0.65)
-            frame = self.fresh_frame()
-            panel = self._ocr_region(frame, 0.40, 0.98)
-            hits = [
-                (t, r)
-                for t, r in panel
-                if sender in t and not t.strip().startswith("@") and len(t) <= 30
-            ]
-            target = min(hits, key=lambda tr: tr[1].y) if hits else None
-            if target is not None:
-                if not self._tap_px(target[1].cx, target[1].cy):
+            cached = self._mention_cache.get(sender)
+            if cached and time.time() - cached[2] < 600:
+                if not self._tap_px(cached[0], cached[1]):
                     self._tap_counts(first_anchor.dx, first_anchor.dy)
             else:
-                log.warning("@ 面板里没 OCR 到「%s」，按校准的第一个结果点按", sender)
-                self._tap_counts(first_anchor.dx, first_anchor.dy)
+                frame = self.fresh_frame()
+                h = float(frame.height or 1384)
+                y0 = max(0.0, (first_anchor.py - 120) / h)
+                y1 = min(1.0, (first_anchor.py + 200) / h)
+                panel = self._ocr_region(frame, y0, y1)
+                hits = [
+                    (t, r)
+                    for t, r in panel
+                    if sender in t and not t.strip().startswith("@") and len(t) <= 30
+                ]
+                target = min(hits, key=lambda tr: tr[1].y) if hits else None
+                if target is not None:
+                    if not self._tap_px(target[1].cx, target[1].cy):
+                        self._tap_counts(first_anchor.dx, first_anchor.dy)
+                    else:
+                        self._mention_cache[sender] = (target[1].cx, target[1].cy, time.time())
+                else:
+                    log.warning("@ 面板里没 OCR 到「%s」，按校准的第一个结果点按", sender)
+                    self._tap_counts(first_anchor.dx, first_anchor.dy)
         else:
             self._tap_counts(first_anchor.dx, first_anchor.dy)
         time.sleep(0.35)
@@ -352,6 +373,7 @@ class IosSession:
         """尽量自动进入目标群；没校准指针时退化为「只校验、不操作」。"""
         title = self.title_text()
         if title and (name in title or title in name):
+            self.prepare()
             return True
         if not self._calib_obj().ready() or not self._anchor("chatBack"):
             return False
@@ -374,6 +396,7 @@ class IosSession:
                     actual = self.title_text() or ""
                     if name in actual or actual in name:
                         log.info("已进入群「%s」", name)
+                        self.prepare()
                         return True
         log.info("会话列表里没找到群「%s」（需要校准 chatBack / 列表区域锚点）", name)
         return False
@@ -429,6 +452,10 @@ class IosSession:
 
         rect = self.profile.pixels(self.profile.chat, frame.width, frame.height)
         crop = crop_frame(frame, rect)
+        # 画面没变就不跑 OCR：直接复用上一次的结果（同时让 pipeline 续期 seen，避免误判新消息）
+        sig = self._chat_signature(crop)
+        if sig is not None and self._chat_sig is not None and self._chat_cache_lines and self._sig_same(sig, self._chat_sig):
+            return self._chat_cache_lines
         items = self.ocr.read(crop)
         lines = rebuild_lines(items, crop.width, crop.height, min_conf=self.cfg.ocr_min_conf)
         split = self.profile.self_threshold * frame.width
@@ -452,7 +479,30 @@ class IosSession:
                     line.sender,
                 )
             )
+        self._chat_sig = sig
+        self._chat_cache_lines = out
         return out
+
+    @staticmethod
+    def _chat_signature(crop) -> "object | None":
+        try:
+            import numpy as np
+
+            arr = np.frombuffer(crop.bgra, dtype=np.uint8).reshape((crop.height, crop.width, 4))
+            return arr[::10, ::10, 0].astype(np.int16)
+        except Exception:  # noqa: BLE001
+            return None
+
+    @staticmethod
+    def _sig_same(a, b) -> bool:
+        try:
+            import numpy as np
+
+            if getattr(a, "shape", None) != getattr(b, "shape", None):
+                return False
+            return float(np.abs(a - b).mean()) < 1.2
+        except Exception:  # noqa: BLE001
+            return False
 
     # ------------------------------------------------------------------ 写
     def send_answer(self, answer: dict, group: str, quote_line=None, style: str | None = None) -> dict:
@@ -489,7 +539,7 @@ class IosSession:
                 if self._typed_partial:
                     log.warning("反@/引用未完成，先点回输入框再清理，避免残留在搜索框里")
                     # 失败时焦点可能停在 @ 面板的搜索框；先点回主输入框，再删残留
-                    self._tap_anchor("chatInput")
+                    self._tap_anchor("inputOpen") or self._tap_anchor("chatInput")
                     time.sleep(0.3)
                     self._kb_clear(48)
                     time.sleep(0.3)

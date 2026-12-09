@@ -117,12 +117,13 @@ struct DashboardView: View {
             HStack(spacing: 8) {
                 Text("画面帧率").font(.system(size: 12)).foregroundColor(.secondary)
                 Picker("画面帧率", selection: Binding(
-                    get: { fps >= 10 ? 2 : fps >= 5 ? 1 : 0 },
-                    set: { fps = [3, 6, 12][$0] }
+                    get: { fps >= 24 ? 3 : fps >= 12 ? 2 : fps >= 6 ? 1 : 0 },
+                    set: { fps = [6, 12, 24, 30][$0] }
                 )) {
                     Text("低").tag(0)
                     Text("中").tag(1)
                     Text("高").tag(2)
+                    Text("超高").tag(3)
                 }
                 .pickerStyle(.segmented)
             }

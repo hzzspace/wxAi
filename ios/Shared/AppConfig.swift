@@ -34,7 +34,7 @@ enum SharedConfig {
             "port": defaultPort,
             "token": defaultToken,
             "deviceName": "iphone12",
-            "fps": 12,
+            "fps": 24,
             "maxWidth": 720,
             "jpegQuality": 0.60,
             "cropX": 0.0,
@@ -48,7 +48,7 @@ enum SharedConfig {
     static var port: Int { defaults.object(forKey: "port") as? Int ?? defaultPort }
     static var token: String { defaults.string(forKey: "token") ?? defaultToken }
     static var deviceName: String { defaults.string(forKey: "deviceName") ?? "iphone12" }
-    static var fps: Int { max(1, defaults.object(forKey: "fps") as? Int ?? 5) }
+    static var fps: Int { max(1, defaults.object(forKey: "fps") as? Int ?? 24) }
     static var maxWidth: Int { max(320, defaults.object(forKey: "maxWidth") as? Int ?? 720) }
     static var jpegQuality: Double {
         let q = defaults.object(forKey: "jpegQuality") as? Double ?? 0.60

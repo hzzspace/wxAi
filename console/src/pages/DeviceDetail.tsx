@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { Card, Tag, Space, Button, Tabs, Slider, Empty, message, Divider } from 'antd';
 import PointerCalib from '../components/PointerCalib';
+import FrameView from '../components/FrameView';
 import {
   ArrowLeftOutlined,
   ReloadOutlined,
@@ -138,7 +139,7 @@ export default function DeviceDetail() {
       } catch {
         /* keep last frame */
       }
-      if (alive) timer = setTimeout(tick, 120);
+      if (alive) timer = setTimeout(tick, 600);
     };
     tick();
     return () => {
@@ -224,17 +225,7 @@ export default function DeviceDetail() {
     <div style={{ width: 230, margin: '0 auto' }}>
       <div style={{ position: 'relative', borderRadius: 40, padding: 9, background: '#1d1d20', boxShadow: '0 18px 40px rgba(0,0,0,.35)' }}>
         <div style={{ position: 'relative', borderRadius: 32, overflow: 'hidden', aspectRatio: '1170 / 2532', background: '#000' }}>
-          {frameSrc ? (
-            <img
-              src={frameSrc}
-              alt={id}
-              style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
-            />
-          ) : (
-            <div style={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center', color: '#4e5969' }}>
-              <MobileOutlined style={{ fontSize: 34 }} />
-            </div>
-          )}
+          <FrameView device={id || 'iphone12'} />
           {!live && (
             <div style={{ position: 'absolute', inset: 0, background: 'rgba(0,0,0,.55)', display: 'grid', placeItems: 'center', color: '#c9d1e3', textAlign: 'center', padding: 20 }}>
               <div>

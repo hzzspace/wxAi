@@ -379,7 +379,15 @@ class Pipeline:
             for line in lines:
                 self.seen[line.signature] = now
             self._self_seeded = True
+            self._seen_group = spec.id
             log.info("启动保护：已忽略 %d 条历史消息，只处理启动后的新消息", len(lines))
+            return False
+        # 从别的页面/群切进来时，先吃掉当前可见的历史，避免一进群就回复旧消息
+        if not getattr(self.cfg, "dry_run", True) and getattr(self, "_seen_group", None) != spec.id:
+            for line in lines:
+                self.seen[line.signature] = now
+            self._seen_group = spec.id
+            log.info("进入群「%s」：忽略 %d 条已有消息，等待新消息", spec.name, len(lines))
             return False
         for line in lines:
             if line.is_self and not allow_self:

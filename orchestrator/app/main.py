@@ -159,6 +159,7 @@ def _ios_slot(device: str) -> dict[str, Any]:
             "receivedAt": 0.0,
             "frameConnected": False,
             "keyboards": set(),
+            "subs": set(),
         }
         IOS_DEVICES[device] = slot
     return slot
@@ -623,6 +624,12 @@ async def ios_frame_ws(ws: WebSocket):
             slot["jpeg"] = jpeg
             slot["meta"] = meta
             slot["receivedAt"] = time.time()
+            # 推给控制台预览订阅者（二进制 JPEG，队列满就丢旧帧，保证只显示最新）
+            for q in list(slot.get("subs") or ()):
+                try:
+                    q.put_nowait(jpeg)
+                except asyncio.QueueFull:
+                    pass
             await hub.broadcast(
                 "ios",
                 {"device": device, **meta, "bytes": len(jpeg), "receivedAt": IOS_LATEST["receivedAt"]},
@@ -632,6 +639,28 @@ async def ios_frame_ws(ws: WebSocket):
     finally:
         IOS_FRAME_CONNECTED = False
         slot["frameConnected"] = False
+
+
+@app.websocket("/ws/ios/preview")
+async def ios_preview_ws(ws: WebSocket):
+    """控制台平滑预览：只推二进制 JPEG，队列只保留最新一帧。"""
+    await ws.accept()
+    device = ws.query_params.get("device", "iphone12")
+    slot = _ios_slot(device)
+    q: asyncio.Queue = asyncio.Queue(maxsize=1)
+    slot.setdefault("subs", set()).add(q)
+    try:
+        if slot.get("jpeg"):
+            await ws.send_bytes(slot["jpeg"])
+        while True:
+            jpeg = await q.get()
+            await ws.send_bytes(jpeg)
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        slot.setdefault("subs", set()).discard(q)
 
 
 @app.get("/api/v1/ios/status")

@@ -367,16 +367,16 @@ void hid_mouse_home(void)
 {
     if (!s_mtx) return;
     xSemaphoreTake(s_mtx, portMAX_DELAY);
-    /* 连续快速推向左上：iOS 指针会在屏幕边缘停住，多次推一定到角落 */
+    /* 连续快速推向右上：iOS 指针会在屏幕边缘停住，多次推一定到角落 */
     for (int i = 0; i < 28; i++) {
-        mouse_send(0, -127, -127, 0);
+        mouse_send(0, 127, 127, 0);
         vTaskDelay(pdMS_TO_TICKS(10));
     }
     vTaskDelay(pdMS_TO_TICKS(90));
     /* 回到角落内几像素，避免指针一半在屏幕外点不中 */
-    mouse_send(0, 6, 6, 0);
-    s_last_px_x = 6;
-    s_last_px_y = 6;
+    mouse_send(0, -6, -6, 0);
+    s_last_px_x = 0;
+    s_last_px_y = 0;
     vTaskDelay(pdMS_TO_TICKS(60));
     xSemaphoreGive(s_mtx);
 }

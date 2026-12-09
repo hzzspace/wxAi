@@ -16,6 +16,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var ws: WSClient?
     private var seq = 0
     private var lastSentAt: CFTimeInterval = 0
+    private var lastSigAt: CFTimeInterval = 0
+    private var lastSig: [UInt8]?
+    private var activeUntil: CFTimeInterval = 0
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         SharedConfig.registerDefaults()
@@ -39,15 +42,26 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
         let now = CACurrentMediaTime()
         // 固定帧率（低/中/高），不做空闲降频；默认高。
-        let maxFps = Double(min(max(1, SharedConfig.fps), 15))
-        let interval = 1.0 / maxFps
-        guard now - lastSentAt >= interval else { return }
+        let maxFps = Double(min(max(1, SharedConfig.fps), 30))
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let exif = Self.exifOrientation(sampleBuffer)
+        let oriented = CIImage(cvPixelBuffer: pixelBuffer).oriented(forExifOrientation: exif)
+
+        // 变化检测：画面在动就按最高帧率，静止就降到 5fps，省 CPU/带宽。
+        if now - lastSigAt >= 1.0 / 15.0 {
+            lastSigAt = now
+            let sig = Self.signature(ciContext, oriented)
+            if Self.changed(sig, lastSig) {
+                lastSig = sig
+                activeUntil = now + 1.5
+            }
+        }
+        let targetFps = now < activeUntil ? maxFps : 5.0
+        guard now - lastSentAt >= 1.0 / targetFps else { return }
         lastSentAt = now
 
         autoreleasepool {
-            guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-            let exif = Self.exifOrientation(sampleBuffer)
-            let full = CIImage(cvPixelBuffer: pixelBuffer).oriented(forExifOrientation: exif)
+            let full = oriented
             let extent = full.extent
             guard extent.width > 1, extent.height > 1 else { return }
 
@@ -61,7 +75,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 .cropped(to: rect)
                 .transformed(by: CGAffineTransform(translationX: -rect.minX, y: -rect.minY))
 
-            let maxW = CGFloat(min(SharedConfig.maxWidth, 640))
+            let maxW = CGFloat(min(SharedConfig.maxWidth, 720))
             if image.extent.width > maxW {
                 let scale = maxW / image.extent.width
                 image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
@@ -69,7 +83,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
             let outW = Int(image.extent.width.rounded())
             let outH = Int(image.extent.height.rounded())
 
-            let quality = min(SharedConfig.jpegQuality, 0.55)
+            let quality = min(SharedConfig.jpegQuality, 0.62)
             let key = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
             guard let jpeg = ciContext.jpegRepresentation(
                 of: image,

@@ -1,0 +1,58 @@
+import { useEffect, useRef } from 'react';
+
+/** 通过 WebSocket 接收二进制 JPEG，直接画到 canvas，避免 HTTP 轮询的卡顿。 */
+export default function FrameView({ device }: { device: string }) {
+  const ref = useRef<HTMLCanvasElement>(null);
+
+  useEffect(() => {
+    let alive = true;
+    let ws: WebSocket | undefined;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+
+    const connect = () => {
+      if (!alive) return;
+      const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+      ws = new WebSocket(`${proto}://${location.host}/ws/ios/preview?device=${encodeURIComponent(device)}`);
+      ws.binaryType = 'blob';
+      ws.onmessage = async (ev) => {
+        if (!alive) return;
+        try {
+          const bmp = await createImageBitmap(ev.data as Blob);
+          const c = ref.current;
+          if (!c) return;
+          if (c.width !== bmp.width || c.height !== bmp.height) {
+            c.width = bmp.width;
+            c.height = bmp.height;
+          }
+          c.getContext('2d')?.drawImage(bmp, 0, 0);
+          bmp.close();
+        } catch {
+          /* skip broken frame */
+        }
+      };
+      ws.onclose = () => {
+        if (alive) retry = setTimeout(connect, 700);
+      };
+      ws.onerror = () => {
+        try {
+          ws?.close();
+        } catch {
+          /* noop */
+        }
+      };
+    };
+
+    connect();
+    return () => {
+      alive = false;
+      if (retry) clearTimeout(retry);
+      try {
+        ws?.close();
+      } catch {
+        /* noop */
+      }
+    };
+  }, [device]);
+
+  return <canvas ref={ref} style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} />;
+}
