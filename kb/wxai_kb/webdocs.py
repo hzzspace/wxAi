@@ -185,7 +185,9 @@ class ZohoDocsCrawler:
         articles: dict[str, str] = {}
         frontier = {s for s in seeds if s.startswith(allowed_prefix)}
         while frontier and len(seen_cats) < self.max_categories:
-            batch = [u for u in frontier if u not in seen_cats][: self.max_categories - len(seen_cats)]
+            batch = [
+                u for u in frontier if u not in seen_cats
+            ][: min(self.max_categories - len(seen_cats), 60)]
             if not batch:
                 break
             frontier = set()
