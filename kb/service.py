@@ -15,7 +15,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import threading
+import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -27,12 +30,15 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from wxai_kb.answer import AnswerEngine, LLMVerifier
+from wxai_kb.dense import NumpyDenseIndex
 from wxai_kb.llm import AnthropicGenerator, OpenAICompatGenerator, StaticGenerator
-from wxai_kb.retrieve import HybridRetriever
+from wxai_kb.providers import ProviderConfig, build_embedder, build_generator, build_reranker
+from wxai_kb.retrieve import HybridRetriever, LexicalReranker
 from wxai_kb.tools import MockZohoTools
 from wxai_kb.zoho import build_sample_chunks
 
 state: dict[str, Any] = {}
+log = logging.getLogger("wxai.kb")
 UPLOAD_FILE = Path(__file__).resolve().parent / "data" / "uploads.jsonl"
 
 
@@ -93,29 +99,70 @@ def _build_verifier():
     return None
 
 
+DENSE_FILE = Path(__file__).resolve().parent / "data" / "dense.npz"
+
+
 def reload(use_samples: bool = True) -> None:
-    retriever = HybridRetriever()
+    from wxai_kb.chunk import Chunk
+
+    providers = state.get("providers") or ProviderConfig.load()
+    state["providers"] = providers
+    state["use_samples"] = use_samples
+
+    retriever = HybridRetriever(reranker=build_reranker(providers) or LexicalReranker())
     if use_samples:
         retriever.add_chunks(build_sample_chunks())
     retriever.add_chunks(_load_uploaded())
     state["retriever"] = retriever
     state["synced_at"] = datetime.now(timezone.utc)
     state["model"] = {
-        "provider": os.environ.get("WXAI_LLM_PROVIDER", "static").lower() or "static",
-        "model": os.environ.get("WXAI_LLM_MODEL", ""),
-        "base_url": os.environ.get("WXAI_LLM_BASE_URL", ""),
-        "has_key": bool(os.environ.get("WXAI_LLM_API_KEY")),
+        "provider": providers.llm_provider,
+        "model": providers.llm_model,
+        "base_url": providers.llm_base_url,
+        "has_key": bool(providers.llm_api_key),
     }
     state["engine"] = AnswerEngine(
         retriever=retriever,
-        generator=_build_generator(),
+        generator=build_generator(providers),
         verifier=_build_verifier(),
         tools=MockZohoTools(),
         kb_synced_at=state["synced_at"],
-        freshness_handoff_minutes=int(os.environ.get("WXAI_FRESHNESS_MINUTES", "120")),
+        freshness_handoff_minutes=int(os.environ.get("WXAI_FRESHNESS_MINUTES", "1440")),
         ai_tag=os.environ.get("WXAI_AI_TAG", "1") != "0",
         min_evidence=float(os.environ.get("WXAI_MIN_EVIDENCE", "0.40")),
     )
+
+    state["dense"] = None
+    if providers.embed_ready():
+        embedder = build_embedder(providers)
+        if embedder is not None:
+            fingerprint = f"{providers.embed_provider}|{providers.embed_model}|{providers.embed_base_url}"
+            dense = NumpyDenseIndex(embedder, DENSE_FILE, fingerprint)
+            state["dense"] = dense
+            state["embedding"] = {"status": "building", "count": dense.count()}
+            snapshot = [
+                Chunk(id=r.id, text=r.text, meta=r.meta) for r in retriever._by_id.values()
+            ]
+
+            def _build() -> None:
+                try:
+                    added = dense.ensure(snapshot)
+                    if state.get("dense") is dense:
+                        retriever.dense = dense
+                    state["embedding"] = {
+                        "status": "ready",
+                        "count": dense.count(),
+                        "added": added,
+                        "model": providers.embed_model,
+                    }
+                    log.info("向量索引就绪：%d 条（新增 %d）", dense.count(), added)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("向量索引构建失败（降级为词面检索）：%s", exc)
+                    state["embedding"] = {"status": "error", "error": str(exc)[:300]}
+
+            threading.Thread(target=_build, name="wxai-embed", daemon=True).start()
+    else:
+        state["embedding"] = {"status": "disabled"}
 
 
 @asynccontextmanager
@@ -228,6 +275,17 @@ def ingest_text(req: TextIngestRequest):
     meta = {"title": req.title or doc_id, "source": req.source or "upload", "url": ""}
     chunks = chunk_text(req.text, doc_id, meta)
     retriever.add_chunks(chunks)
+    dense = state.get("dense")
+    if dense is not None and retriever.dense is None:
+        try:
+            from wxai_kb.chunk import Chunk
+
+            snapshot = [Chunk(id=r.id, text=r.text, meta=r.meta) for r in retriever._by_id.values()]
+            dense.ensure(snapshot)
+            retriever.dense = dense
+            state["embedding"] = {"status": "ready", "count": dense.count()}
+        except Exception as exc:  # noqa: BLE001
+            log.warning("上传后向量化失败：%s", exc)
     _append_uploaded(chunks)
     state["synced_at"] = datetime.now(timezone.utc)
     state["engine"].kb_synced_at = state["synced_at"]
@@ -241,15 +299,15 @@ def ingest_text(req: TextIngestRequest):
 
 @app.post("/kb/reset")
 def kb_reset():
-    """清空知识库（含已上传并持久化的文档）。"""
-    state["retriever"] = HybridRetriever()
-    state["engine"].retriever = state["retriever"]
+    """清空知识库（含已上传并持久化的文档与向量）。"""
     try:
         UPLOAD_FILE.unlink(missing_ok=True)
     except OSError:
         pass
-    state["synced_at"] = datetime.now(timezone.utc)
-    state["engine"].kb_synced_at = state["synced_at"]
+    dense = state.get("dense")
+    if dense is not None:
+        dense.reset()
+    reload(use_samples=False)
     return {"chunks": 0, "syncedAt": state["synced_at"].isoformat()}
 
 
@@ -296,10 +354,127 @@ def set_model(req: ModelRequest):
     else:
         gen = StaticGenerator("需要人工确认")
     state["engine"].generator = gen
+    providers = state.get("providers") or ProviderConfig.load()
+    providers.llm_provider = provider
+    providers.llm_base_url = req.base_url
+    if req.api_key:
+        providers.llm_api_key = req.api_key
+    providers.llm_model = req.model
+    providers.save()
+    state["providers"] = providers
     state["model"] = {
         "provider": provider,
         "model": req.model,
         "base_url": req.base_url,
-        "has_key": bool(req.api_key or os.environ.get("WXAI_LLM_API_KEY")),
+        "has_key": bool(req.api_key or providers.llm_api_key),
     }
     return {"provider": provider, "model": req.model, "baseUrl": req.base_url, "hasKey": state["model"]["has_key"]}
+
+
+# ---------------------------------------------------------------------------
+# 供应商配置（Embedding / Rerank / LLM）与 Zoho 同步
+# ---------------------------------------------------------------------------
+
+
+class ProvidersRequest(BaseModel):
+    embed_provider: str | None = None
+    embed_base_url: str | None = None
+    embed_api_key: str | None = None
+    embed_model: str | None = None
+    rerank_provider: str | None = None
+    rerank_base_url: str | None = None
+    rerank_api_key: str | None = None
+    rerank_model: str | None = None
+    llm_provider: str | None = None
+    llm_base_url: str | None = None
+    llm_api_key: str | None = None
+    llm_model: str | None = None
+
+
+@app.get("/providers")
+def get_providers():
+    cfg: ProviderConfig = state.get("providers") or ProviderConfig.load()
+    return {
+        "config": cfg.masked(),
+        "embedding": state.get("embedding", {"status": "disabled"}),
+        "chunks": len(getattr(state.get("retriever"), "_by_id", {})),
+        "dense": getattr(state.get("dense"), "count", lambda: 0)(),
+    }
+
+
+@app.post("/providers")
+def set_providers(req: ProvidersRequest):
+    cfg: ProviderConfig = state.get("providers") or ProviderConfig.load()
+    for key, val in req.model_dump(exclude_none=True).items():
+        setattr(cfg, key, val)
+    cfg.save()
+    state["providers"] = cfg
+    reload(use_samples=bool(state.get("use_samples", False)))
+    return {"config": cfg.masked(), "embedding": state.get("embedding")}
+
+
+class ZohoSyncRequest(BaseModel):
+    dc: str = "com"
+    since: str = ""
+    sources: str = "desk_kb,crm_solutions,crm_products"
+    client_id: str = ""
+    client_secret: str = ""
+    refresh_token: str = ""
+    org_id: str = ""
+
+
+@app.get("/sync/status")
+def sync_status():
+    return state.get("sync") or {"running": False, "result": None}
+
+
+@app.post("/sync/zoho")
+def sync_zoho(req: ZohoSyncRequest):
+    if (state.get("sync") or {}).get("running"):
+        raise HTTPException(409, "同步进行中")
+    from wxai_kb.zoho import ZohoConfig, ZohoSync
+
+    cfg = ZohoConfig(
+        dc=req.dc,
+        client_id=req.client_id or os.environ.get("ZOHO_CLIENT_ID", ""),
+        client_secret=req.client_secret or os.environ.get("ZOHO_CLIENT_SECRET", ""),
+        refresh_token=req.refresh_token or os.environ.get("ZOHO_REFRESH_TOKEN", ""),
+        org_id=req.org_id or os.environ.get("ZOHO_DESK_ORG_ID", ""),
+    )
+    if not (cfg.client_id and cfg.client_secret and cfg.refresh_token):
+        raise HTTPException(400, "缺少 Zoho OAuth（client_id/client_secret/refresh_token）")
+    sources = tuple(s.strip() for s in req.sources.split(",") if s.strip())
+    state["sync"] = {"running": True, "startedAt": time.time(), "result": None}
+
+    def _run() -> None:
+        try:
+            report = ZohoSync(cfg, sources=sources).sync(since=req.since)
+            retriever: HybridRetriever = state["retriever"]
+            retriever.add_chunks(report.chunks)
+            _append_uploaded(report.chunks)
+            dense = state.get("dense")
+            if dense is not None and retriever.dense is None:
+                from wxai_kb.chunk import Chunk
+
+                snapshot = [Chunk(id=r.id, text=r.text, meta=r.meta) for r in retriever._by_id.values()]
+                dense.ensure(snapshot)
+                retriever.dense = dense
+            state["synced_at"] = datetime.now(timezone.utc)
+            state["engine"].kb_synced_at = state["synced_at"]
+            state["sync"] = {
+                "running": False,
+                "finishedAt": time.time(),
+                "result": {
+                    "docs": len(report.docs),
+                    "chunks": len(report.chunks),
+                    "chunksTotal": len(getattr(retriever, "_by_id", {})),
+                    "errors": report.errors[:10],
+                    "summary": report.summary(),
+                },
+            }
+        except Exception as exc:  # noqa: BLE001
+            log.exception("Zoho 同步失败")
+            state["sync"] = {"running": False, "finishedAt": time.time(), "error": str(exc)[:500]}
+
+    threading.Thread(target=_run, name="wxai-zoho-sync", daemon=True).start()
+    return {"started": True}

@@ -11,6 +11,7 @@ import {
   Space,
   Tag,
   Typography,
+  Alert,
 } from 'antd';
 import {
   CloudUploadOutlined,
@@ -63,6 +64,26 @@ export default function Qa() {
   const [uploading, setUploading] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
+  const [embedProvider, setEmbedProvider] = useState('dashscope');
+  const [embedModel, setEmbedModel] = useState('text-embedding-v3');
+  const [embedKey, setEmbedKey] = useState('');
+  const [rerankProvider, setRerankProvider] = useState('dashscope');
+  const [rerankModel, setRerankModel] = useState('gte-rerank-v2');
+  const [rerankKey, setRerankKey] = useState('');
+  const [providers, setProviders] = useState<any>(null);
+  const [savingProviders, setSavingProviders] = useState(false);
+  const [zoho, setZoho] = useState({
+    dc: 'com',
+    sources: 'desk_kb,crm_solutions,crm_products',
+    since: '',
+    client_id: '',
+    client_secret: '',
+    refresh_token: '',
+    org_id: '',
+  });
+  const [sync, setSync] = useState<any>(null);
+  const [syncing, setSyncing] = useState(false);
+
   const loadModels = () =>
     fetch(`${BRAIN}/models`)
       .then((r) => r.json())
@@ -74,9 +95,86 @@ export default function Qa() {
       })
       .catch(() => message.error('Brain 未启动（8100）'));
 
+  const loadProviders = () =>
+    fetch(`${BRAIN}/providers`)
+      .then((r) => r.json())
+      .then((j) => {
+        setProviders(j);
+        if (j.config) {
+          setEmbedProvider(j.config.embed_provider || 'dashscope');
+          setEmbedModel(j.config.embed_model || 'text-embedding-v3');
+          setRerankProvider(j.config.rerank_provider || 'dashscope');
+          setRerankModel(j.config.rerank_model || 'gte-rerank-v2');
+        }
+      })
+      .catch(() => undefined);
+
+  const loadSync = () =>
+    fetch(`${BRAIN}/sync/status`)
+      .then((r) => r.json())
+      .then((j) => {
+        setSync(j);
+        setSyncing(!!j.running);
+      })
+      .catch(() => undefined);
+
   useEffect(() => {
     loadModels();
+    loadProviders();
+    loadSync();
+    const t = setInterval(() => {
+      loadProviders();
+      loadSync();
+    }, 4000);
+    return () => clearInterval(t);
   }, []);
+
+  const saveProviders = async () => {
+    setSavingProviders(true);
+    try {
+      const payload: any = {
+        embed_provider: embedProvider,
+        embed_model: embedModel,
+        rerank_provider: rerankProvider,
+        rerank_model: rerankModel,
+      };
+      if (embedKey) payload.embed_api_key = embedKey;
+      if (rerankKey) payload.rerank_api_key = rerankKey;
+      const r = await fetch(`${BRAIN}/providers`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.detail || '保存失败');
+      message.success('已保存，正在重建向量索引（后台）');
+      setEmbedKey('');
+      setRerankKey('');
+      loadProviders();
+    } catch (e: any) {
+      message.error(String(e.message || e));
+    } finally {
+      setSavingProviders(false);
+    }
+  };
+
+  const startSync = async () => {
+    setSyncing(true);
+    try {
+      const r = await fetch(`${BRAIN}/sync/zoho`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(zoho),
+      });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.detail || '启动失败');
+      message.success('Zoho 同步已启动（后台）');
+      loadSync();
+    } catch (e: any) {
+      setSyncing(false);
+      message.error(String(e.message || e));
+    }
+  };
 
   const ask = async () => {
     if (!question.trim()) return;
@@ -296,6 +394,117 @@ export default function Qa() {
               </Button>
               <div className="text-sub" style={{ fontSize: 11 }}>
                 支持 txt / md / jsonl / csv（UTF-8）。入库后立即参与检索；同一套知识库供群回复使用。
+              </div>
+            </Space>
+          </Card>
+          <Card size="small" title="检索增强（Embedding / Rerank）" style={{ borderRadius: 12, marginTop: 16 }}>
+            <Space direction="vertical" style={{ width: '100%' }} size={10}>
+              <div className="text-sub" style={{ fontSize: 11 }}>
+                当前向量：{providers?.dense ?? 0} 条 · 状态：
+                <Tag color={providers?.embedding?.status === 'ready' ? 'green' : providers?.embedding?.status === 'error' ? 'red' : 'default'}>
+                  {providers?.embedding?.status || '-'}
+                </Tag>
+                {providers?.embedding?.error ? <span style={{ color: '#cf1322' }}>{providers.embedding.error}</span> : null}
+              </div>
+              <Select
+                value={embedProvider}
+                onChange={setEmbedProvider}
+                style={{ width: '100%' }}
+                options={[
+                  { value: 'dashscope', label: 'Embedding · 阿里云百炼（text-embedding-v3）' },
+                  { value: 'siliconflow', label: 'Embedding · SiliconFlow（bge-m3）' },
+                  { value: 'openai', label: 'Embedding · OpenAI' },
+                  { value: 'compatible', label: 'Embedding · 其他 OpenAI 兼容' },
+                  { value: 'none', label: '不启用向量（仅词面检索）' },
+                ]}
+              />
+              {embedProvider !== 'none' && (
+                <>
+                  <Input value={embedModel} onChange={(e) => setEmbedModel(e.target.value)} placeholder="Embedding 模型名" />
+                  <Input.Password
+                    value={embedKey}
+                    onChange={(e) => setEmbedKey(e.target.value)}
+                    placeholder={providers?.config?.embed_api_key ? `Key 已保存（${providers.config.embed_api_key}），留空不修改` : 'Embedding API Key'}
+                  />
+                </>
+              )}
+              <Select
+                value={rerankProvider}
+                onChange={setRerankProvider}
+                style={{ width: '100%' }}
+                options={[
+                  { value: 'dashscope', label: 'Rerank · 百炼（gte-rerank-v2）' },
+                  { value: 'siliconflow', label: 'Rerank · SiliconFlow（bge-reranker-v2-m3）' },
+                  { value: 'compatible', label: 'Rerank · 其他兼容接口' },
+                  { value: 'none', label: '不启用重排（仅 RRF）' },
+                ]}
+              />
+              {rerankProvider !== 'none' && (
+                <>
+                  <Input value={rerankModel} onChange={(e) => setRerankModel(e.target.value)} placeholder="Rerank 模型名" />
+                  <Input.Password
+                    value={rerankKey}
+                    onChange={(e) => setRerankKey(e.target.value)}
+                    placeholder={providers?.config?.rerank_api_key ? `Key 已保存（${providers.config.rerank_api_key}），留空不修改` : 'Rerank API Key'}
+                  />
+                </>
+              )}
+              <Button type="primary" block loading={savingProviders} onClick={saveProviders}>
+                保存并重建向量
+              </Button>
+              <div className="text-sub" style={{ fontSize: 11 }}>
+                准确率关键：混合检索（BM25+向量）→ 重排 → 只按引用回答。密钥只存在本机 kb/data/providers.json。
+              </div>
+            </Space>
+          </Card>
+
+          <Card size="small" title="Zoho 知识同步（Desk KB / CRM）" style={{ borderRadius: 12, marginTop: 16 }}>
+            <Space direction="vertical" style={{ width: '100%' }} size={10}>
+              <Space wrap>
+                <Select
+                  value={zoho.dc}
+                  onChange={(v) => setZoho((z) => ({ ...z, dc: v }))}
+                  style={{ width: 110 }}
+                  options={[
+                    { value: 'com', label: 'zoho.com' },
+                    { value: 'com.cn', label: 'zoho.com.cn' },
+                    { value: 'eu', label: 'zoho.eu' },
+                    { value: 'in', label: 'zoho.in' },
+                    { value: 'com.au', label: 'zoho.com.au' },
+                    { value: 'jp', label: 'zoho.jp' },
+                    { value: 'ca', label: 'zoho.ca' },
+                  ]}
+                />
+                <Input
+                  value={zoho.sources}
+                  onChange={(e) => setZoho((z) => ({ ...z, sources: e.target.value }))}
+                  placeholder="sources: desk_kb,crm_solutions"
+                  style={{ width: 240 }}
+                />
+                <Input
+                  value={zoho.since}
+                  onChange={(e) => setZoho((z) => ({ ...z, since: e.target.value }))}
+                  placeholder="since（可选，ISO 时间）"
+                  style={{ width: 190 }}
+                />
+              </Space>
+              <Input value={zoho.client_id} onChange={(e) => setZoho((z) => ({ ...z, client_id: e.target.value }))} placeholder="Zoho Client ID" />
+              <Input.Password value={zoho.client_secret} onChange={(e) => setZoho((z) => ({ ...z, client_secret: e.target.value }))} placeholder="Zoho Client Secret" />
+              <Input.Password value={zoho.refresh_token} onChange={(e) => setZoho((z) => ({ ...z, refresh_token: e.target.value }))} placeholder="Zoho Refresh Token" />
+              <Input value={zoho.org_id} onChange={(e) => setZoho((z) => ({ ...z, org_id: e.target.value }))} placeholder="Desk Org ID" />
+              <Button type="primary" block loading={syncing} onClick={startSync}>
+                开始同步 Zoho 知识
+              </Button>
+              {sync?.running && <Alert type="info" showIcon message="正在同步（后台），完成后自动入库并向量化" />}
+              {sync?.error && <Alert type="error" showIcon message={sync.error} />}
+              {sync?.result && (
+                <div className="text-sub" style={{ fontSize: 11 }}>
+                  上次同步：文档 {sync.result.docs ?? '-'} · 新增块 {sync.result.chunks ?? '-'} · 总块 {sync.result.chunksTotal ?? '-'}
+                  {sync.result.errors?.length ? ` · 错误 ${sync.result.errors.length}` : ''}
+                </div>
+              )}
+              <div className="text-sub" style={{ fontSize: 11 }}>
+                Zoho 的正式知识走 Desk Articles / CRM 模块，需要 OAuth（client_id/secret/refresh_token）。
               </div>
             </Space>
           </Card>
