@@ -261,6 +261,7 @@ def reload(use_samples: bool = True) -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     reload(use_samples=os.environ.get("WXAI_KB_SAMPLES", "1") != "0")
+    threading.Thread(target=_web_scheduler, name="wxai-web-scheduler", daemon=True).start()
     yield
 
 
@@ -616,24 +617,37 @@ def web_status():
     }
 
 
-@app.post("/sync/web")
-def sync_web(req: WebSyncRequest):
-    if (state.get("websync") or {}).get("running"):
-        raise HTTPException(409, "官方文档同步进行中")
+WEB_META = Path(__file__).resolve().parent / "data" / "websync_meta.json"
+
+
+def _web_meta() -> dict:
+    try:
+        return json.loads(WEB_META.read_text("utf-8"))
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _save_web_meta(data: dict) -> None:
+    try:
+        WEB_META.parent.mkdir(parents=True, exist_ok=True)
+        WEB_META.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
+    except OSError:
+        pass
+
+
+def _start_web_sync(products: list[str], locale: str, limit: int, refresh_days: int) -> list:
     from wxai_kb.webdocs import ZohoDocsCrawler, docs_to_chunks, seeds_for
 
-    products = [p.strip().lower() for p in req.products if p.strip()]
-    if not products:
-        raise HTTPException(400, "至少选择一个产品")
-    seeds = seeds_for(products, req.locale)
+    products = [p.strip().lower() for p in products if p.strip()]
+    seeds = seeds_for(products, locale)
     if not seeds:
-        raise HTTPException(400, "这些产品没有可用的文档源")
+        raise ValueError("这些产品没有可用的文档源")
 
     state["websync"] = {
         "running": True,
         "startedAt": time.time(),
         "products": products,
-        "locale": req.locale,
+        "locale": locale,
         "progress": {"done": 0, "total": 0},
         "result": None,
     }
@@ -650,8 +664,8 @@ def sync_web(req: WebSyncRequest):
             docs, report = crawler.sync(
                 seeds,
                 state_json,
-                limit=max(1, min(req.limit, 5000)),
-                refresh_days=max(0, req.refresh_days),
+                limit=max(1, min(limit, 5000)),
+                refresh_days=max(0, refresh_days),
                 progress=_progress,
             )
             chunks = docs_to_chunks(docs)
@@ -664,16 +678,20 @@ def sync_web(req: WebSyncRequest):
             state["synced_at"] = datetime.now(timezone.utc)
             state["engine"].kb_synced_at = state["synced_at"]
             total_chunks = sum(
-                1 for c in getattr(retriever, "_by_id", {}).values() if (c.meta or {}).get("source") == "zoho-docs"
+                1
+                for c in getattr(retriever, "_by_id", {}).values()
+                if (c.meta or {}).get("source") == "zoho-docs"
             )
+            result = {**report.as_dict(), "chunksTotal": total_chunks, "docsTotal": len(state_json)}
             state["websync"] = {
                 "running": False,
                 "finishedAt": time.time(),
                 "products": products,
-                "locale": req.locale,
+                "locale": locale,
                 "progress": {"done": report.fetched, "total": report.fetched},
-                "result": {**report.as_dict(), "chunksTotal": total_chunks, "docsTotal": len(state_json)},
+                "result": result,
             }
+            _save_web_meta({"finishedAt": time.time(), "products": products, "locale": locale, "result": result})
             log.info("官方文档同步完成：%s", report.as_dict())
         except Exception as exc:  # noqa: BLE001
             log.exception("官方文档同步失败")
@@ -682,8 +700,45 @@ def sync_web(req: WebSyncRequest):
                 "finishedAt": time.time(),
                 "error": str(exc)[:500],
             }
+            _save_web_meta({"finishedAt": time.time(), "error": str(exc)[:300]})
 
     threading.Thread(target=_run, name="wxai-web-sync", daemon=True).start()
+    return seeds
+
+
+def _web_scheduler() -> None:
+    """后台定时增量同步，默认 24 小时一次（WXAI_WEB_AUTOSYNC=0 可关闭）。"""
+    if os.environ.get("WXAI_WEB_AUTOSYNC", "1") == "0":
+        return
+    interval = float(os.environ.get("WXAI_WEB_INTERVAL_HOURS", "24"))
+    products = [p.strip() for p in os.environ.get("WXAI_WEB_PRODUCTS", "desk,crm").split(",") if p.strip()]
+    limit = int(os.environ.get("WXAI_WEB_LIMIT", "800"))
+    while True:
+        try:
+            if not products:
+                time.sleep(1800)
+                continue
+            last = float(_web_meta().get("finishedAt", 0))
+            running = bool((state.get("websync") or {}).get("running"))
+            if not running and time.time() - last >= interval * 3600:
+                log.info("自动同步官方文档：%s", products)
+                _start_web_sync(products, "auto", limit, int(interval))
+        except Exception:  # noqa: BLE001
+            log.exception("自动同步调度失败")
+        time.sleep(1800)
+
+
+@app.post("/sync/web")
+def sync_web(req: WebSyncRequest):
+    if (state.get("websync") or {}).get("running"):
+        raise HTTPException(409, "官方文档同步进行中")
+    products = [p.strip().lower() for p in req.products if p.strip()]
+    if not products:
+        raise HTTPException(400, "至少选择一个产品")
+    try:
+        seeds = _start_web_sync(products, req.locale, req.limit, req.refresh_days)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     return {"started": True, "seeds": seeds}
 
 

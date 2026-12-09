@@ -31,6 +31,11 @@ if (-not $py) { throw "找不到 python，请修改脚本里的 `$py" }
 $env:WXAI_FRESHNESS_MINUTES = "1440"
 # 生产/自建知识库：不加载内置 Zoho 样例，只用自己的上传文档
 $env:WXAI_KB_SAMPLES = "0"
+# Zoho 官方文档：启动后自动增量同步（关闭设为 0）
+$env:WXAI_WEB_AUTOSYNC = "1"
+$env:WXAI_WEB_INTERVAL_HOURS = "24"
+$env:WXAI_WEB_PRODUCTS = "desk,crm"
+$env:WXAI_WEB_LIMIT = "800"
 
 function Test-Port([int]$port) {
     return [bool](Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)

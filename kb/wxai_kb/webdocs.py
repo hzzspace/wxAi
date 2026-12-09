@@ -204,8 +204,8 @@ class ZohoDocsCrawler:
                     ]
                     for url in page_articles:
                         articles.setdefault(url.split("#")[0], cat)
-                    if page_articles:
-                        continue
+                    # 不因「页面里有几篇推荐文章」就停止下钻：Zoho 的中间分类
+                    # 也会展示精选文章，真正的完整列表在叶子分类里。
                     for url in sorted(set(_CAT_RX.findall(html))):
                         url = url.split("#")[0]
                         if "/articles/" in url or not url.startswith(allowed_prefix):
@@ -304,8 +304,26 @@ class ZohoDocsCrawler:
                     fresh = True
             if not meta or fresh:
                 pending.append((url, product, seed, locale))
-        pending.sort(key=lambda x: x[0])
-        pending = pending[: max(0, limit)]
+        pending.sort(key=lambda x: (x[1], x[0]))
+        # 多产品时按产品均分本次额度，避免 URL 排序把某个产品挤掉
+        if pending and limit > 0:
+            import math
+
+            per = max(1, math.ceil(limit / max(1, len(seeds))))
+            buckets: dict[str, list[tuple[str, str, str, str]]] = {}
+            for item in pending:
+                buckets.setdefault(item[1], []).append(item)
+            selected: list[tuple[str, str, str, str]] = []
+            for items in buckets.values():
+                selected.extend(items[:per])
+            if len(selected) < limit:
+                chosen = {x[0] for x in selected}
+                for item in pending:
+                    if item[0] not in chosen:
+                        selected.append(item)
+                        if len(selected) >= limit:
+                            break
+            pending = selected[:limit]
 
         docs: list[WebDoc] = []
         done = 0
