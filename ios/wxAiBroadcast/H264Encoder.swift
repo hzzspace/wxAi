@@ -64,22 +64,23 @@ final class H264Encoder {
 
         let pts = presentationTime.isValid ? presentationTime
             : CMTime(seconds: CACurrentMediaTime(), preferredTimescale: 600)
-        VTCompressionSessionEncodeFrame(
+        VTCompressionSessionEncodeFrameWithOutputHandler(
             session,
             imageBuffer: pixelBuffer,
             presentationTimeStamp: pts,
             duration: .invalid,
             frameProperties: nil,
             sourceFrameRefcon: nil,
-            infoFlagsOut: nil
-        ) { [weak self] status, _, sampleBuffer in
-            guard let self else { return }
-            self.lock.lock()
-            self.inFlight = false
-            self.lock.unlock()
-            guard status == noErr, let sb = sampleBuffer else { return }
-            self.handle(sb)
-        }
+            infoFlagsOut: nil,
+            outputHandler: { [weak self] status, _, sampleBuffer in
+                guard let self else { return }
+                self.lock.lock()
+                self.inFlight = false
+                self.lock.unlock()
+                guard status == noErr, let sb = sampleBuffer else { return }
+                self.handle(sb)
+            }
+        )
     }
 
     func invalidate() {
@@ -93,7 +94,7 @@ final class H264Encoder {
 
     private func handle(_ sampleBuffer: CMSampleBuffer) {
         guard let fmt = CMSampleBufferGetFormatDescription(sampleBuffer) else { return }
-        if lastFormat == nil || !CMFormatDescriptionEqual(fmt, lastFormat!) {
+        if lastFormat == nil || !CMFormatDescriptionEqual(fmt, otherFormatDescription: lastFormat!) {
             lastFormat = fmt
             if let (avcc, codec) = Self.avcC(from: fmt) {
                 onConfig?(avcc, codec)
