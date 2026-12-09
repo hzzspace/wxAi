@@ -382,13 +382,26 @@ class Pipeline:
             self._seen_group = spec.id
             log.info("启动保护：已忽略 %d 条历史消息，只处理启动后的新消息", len(lines))
             return False
-        # 从别的页面/群切进来时，先吃掉当前可见的历史，避免一进群就回复旧消息
+        # 从别的页面/群切进来时，先吃掉当前可见的历史，避免一进群就回复旧消息；
+        # 但如果是列表页看到「有人@我」才进的群，就只保留最新那条触发消息处理。
         if not getattr(self.cfg, "dry_run", True) and getattr(self, "_seen_group", None) != spec.id:
+            cand = None
+            if getattr(self.session, "entry_trigger", False):
+                trig = list(getattr(spec, "triggers", []) or [])
+                hits = [
+                    line for line in lines
+                    if not line.is_self and any(t and t in line.text for t in trig)
+                ]
+                cand = hits[-1] if hits else None
             for line in lines:
+                if cand is not None and line is cand:
+                    continue
                 self.seen[line.signature] = now
             self._seen_group = spec.id
-            log.info("进入群「%s」：忽略 %d 条已有消息，等待新消息", spec.name, len(lines))
-            return False
+            if cand is None:
+                log.info("进入群「%s」：忽略 %d 条已有消息，等待新消息", spec.name, len(lines))
+                return False
+            log.info("进群发现新 @：%s", cand.text[:50])
         for line in lines:
             if line.is_self and not allow_self:
                 continue

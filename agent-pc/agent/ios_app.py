@@ -93,6 +93,7 @@ class IosSession:
         self._chat_sig = None
         self._chat_cache_lines: list[ChatLine] = []
         self._mention_cache: dict[str, tuple[int, int, float]] = {}
+        self._entry_trigger = False
 
     # ------------------------------------------------------------- 指针校准
     def _calib_path(self) -> Path:
@@ -382,20 +383,27 @@ class IosSession:
     def navigate_to_group(self, name: str) -> bool:
         if not self._calib_obj().ready() or not self._anchor("chatBack"):
             return False
+        self._entry_trigger = False
         title = (self.title_text() or "").strip()
         # 不在会话列表就先返回列表
         if title and "微信" not in title and "WeChat" not in title:
             if self._tap_anchor("chatBack"):
                 time.sleep(0.7)
         frame = self.fresh_frame()
-        for text, rect in self._ocr_region(frame, 0.08, 0.88):
+        rows = self._ocr_region(frame, 0.08, 0.88)
+        for text, rect in rows:
             t = text.strip()
             if t and (t == name or t.startswith(name)) and len(t) <= 24:
                 if self._tap_px(rect.cx, rect.cy):
                     time.sleep(0.8)
                     actual = self.title_text() or ""
                     if name in actual or actual in name:
-                        log.info("已进入群「%s」", name)
+                        # 该行下面 90px 内是消息预览；带 @ 说明进群后要处理最新那条
+                        preview = " ".join(
+                            x for x, r in rows if rect.y + rect.h - 8 <= r.y <= rect.y + rect.h + 95
+                        )
+                        self._entry_trigger = "@" in preview or "有人@" in preview
+                        log.info("已进入群「%s」%s", name, "（有新 @，进群后处理）" if self._entry_trigger else "")
                         self.prepare()
                         return True
         log.info("会话列表里没找到群「%s」（需要校准 chatBack / 列表区域锚点）", name)
