@@ -416,7 +416,9 @@ class Pipeline:
         if target is None:
             return False
 
-        if spec.require_at and not any(t and t in target.text for t in spec.triggers):
+        if spec.require_at and not any(
+            t and t in target.text.replace("＠", "@") for t in spec.triggers
+        ):
             log.debug("[%s] 未命中触发词 %s，忽略：%s", spec.name, spec.triggers, target.text[:40])
             self.seen[target.signature] = now
             self._prune_seen()
