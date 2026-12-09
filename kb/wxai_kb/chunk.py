@@ -15,6 +15,7 @@ def html_to_text(raw: str) -> str:
     """把 Zoho KB 的 HTML 转成保留结构的纯文本。"""
     s = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", raw)
     s = re.sub(r"(?i)<br\s*/?>", "\n", s)
+    s = re.sub(r"(?i)</t[dh]\s*>", " | ", s)
     s = re.sub(r"(?i)<li[^>]*>", "\n- ", s)
     s = re.sub(r"(?i)</li\s*>", "\n", s)
     s = re.sub(r"(?i)</?(p|div|section|article|tr|h[1-6])[^>]*>", "\n", s)

@@ -5,6 +5,7 @@ import {
   Descriptions,
   Divider,
   Input,
+  InputNumber,
   message,
   Popconfirm,
   Select,
@@ -85,6 +86,11 @@ export default function Qa() {
   });
   const [sync, setSync] = useState<any>(null);
   const [syncing, setSyncing] = useState(false);
+  const [webProducts, setWebProducts] = useState<string[]>(['desk', 'crm']);
+  const [webLocale, setWebLocale] = useState('auto');
+  const [webLimit, setWebLimit] = useState<number>(300);
+  const [webRefresh, setWebRefresh] = useState<number>(0);
+  const [webSync, setWebSync] = useState<any>(null);
   const [redirectUri, setRedirectUri] = useState('http://localhost:8100/sync/zoho/callback');
   const [zohoCfg, setZohoCfg] = useState<any>(null);
 
@@ -158,14 +164,58 @@ export default function Qa() {
     }
   };
 
+  const loadWebSync = () =>
+    fetch(`${BRAIN}/sync/web/status`)
+      .then((r) => r.json())
+      .then(setWebSync)
+      .catch(() => undefined);
+
+  const startWebSync = async () => {
+    if (!webProducts.length) {
+      message.warning('至少选一个产品');
+      return;
+    }
+    try {
+      const r = await fetch(`${BRAIN}/sync/web`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          products: webProducts,
+          locale: webLocale,
+          limit: webLimit || 300,
+          refresh_days: webRefresh || 0,
+        }),
+      });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.detail || '启动失败');
+      message.success('官方文档同步已启动（后台）');
+      loadWebSync();
+    } catch (e: any) {
+      message.error(String(e.message || e));
+    }
+  };
+
+  const resetWeb = async () => {
+    try {
+      await fetch(`${BRAIN}/sync/web/reset`, { method: 'POST' });
+      message.success('官方文档索引已清空');
+      loadWebSync();
+      loadModels();
+    } catch {
+      message.error('清空失败');
+    }
+  };
+
   useEffect(() => {
     loadModels();
     loadProviders();
     loadSync();
     loadZohoCfg();
+    loadWebSync();
     const t = setInterval(() => {
       loadProviders();
       loadSync();
+      loadWebSync();
     }, 4000);
     return () => clearInterval(t);
   }, []);
@@ -519,7 +569,107 @@ export default function Qa() {
             </Space>
           </Card>
 
-          <Card size="small" title="Zoho 知识同步（Desk KB / CRM）" style={{ borderRadius: 12, marginTop: 16 }}>
+          <Card size="small" title="Zoho 官方文档同步（推荐 · 无需 OAuth）" style={{ borderRadius: 12, marginTop: 16 }}>
+            <Space direction="vertical" style={{ width: '100%' }} size={10}>
+              <Select
+                mode="multiple"
+                value={webProducts}
+                onChange={setWebProducts}
+                style={{ width: '100%' }}
+                maxTagCount="responsive"
+                options={[
+                  { value: 'desk', label: 'Zoho Desk' },
+                  { value: 'crm', label: 'Zoho CRM' },
+                  { value: 'books', label: 'Zoho Books' },
+                  { value: 'invoice', label: 'Zoho Invoice' },
+                  { value: 'inventory', label: 'Zoho Inventory' },
+                  { value: 'people', label: 'Zoho People' },
+                  { value: 'recruit', label: 'Zoho Recruit' },
+                  { value: 'projects', label: 'Zoho Projects' },
+                  { value: 'sprints', label: 'Zoho Sprints' },
+                  { value: 'mail', label: 'Zoho Mail' },
+                  { value: 'workplace', label: 'Zoho Workplace' },
+                  { value: 'creator', label: 'Zoho Creator' },
+                  { value: 'campaigns', label: 'Zoho Campaigns' },
+                  { value: 'assist', label: 'Zoho Assist' },
+                  { value: 'meeting', label: 'Zoho Meeting' },
+                  { value: 'notebook', label: 'Zoho Notebook' },
+                  { value: 'payments', label: 'Zoho Payments' },
+                  { value: 'sites', label: 'Zoho Sites' },
+                  { value: 'workdrive', label: 'Zoho WorkDrive' },
+                  { value: 'catalyst', label: 'Zoho Catalyst' },
+                  { value: 'analytics', label: 'Zoho Analytics' },
+                  { value: 'flow', label: 'Zoho Flow' },
+                  { value: 'salesiq', label: 'Zoho SalesIQ' },
+                  { value: 'teaminbox', label: 'Zoho TeamInbox' },
+                  { value: 'forms', label: 'Zoho Forms' },
+                  { value: 'survey', label: 'Zoho Survey' },
+                  { value: 'sign', label: 'Zoho Sign' },
+                  { value: 'learn', label: 'Zoho Learn' },
+                  { value: 'commerce', label: 'Zoho Commerce' },
+                  { value: 'billing', label: 'Zoho Billing' },
+                ]}
+              />
+              <Space wrap>
+                <Select
+                  value={webLocale}
+                  onChange={setWebLocale}
+                  style={{ width: 150 }}
+                  options={[
+                    { value: 'auto', label: '中文优先（自动）' },
+                    { value: 'zh', label: '仅中文' },
+                    { value: 'en', label: '仅英文' },
+                  ]}
+                />
+                <InputNumber
+                  min={10}
+                  max={5000}
+                  value={webLimit}
+                  onChange={(v) => setWebLimit(Number(v || 300))}
+                  style={{ width: 150 }}
+                  placeholder="本次最多篇数"
+                />
+                <InputNumber
+                  min={0}
+                  max={365}
+                  value={webRefresh}
+                  onChange={(v) => setWebRefresh(Number(v || 0))}
+                  style={{ width: 170 }}
+                  placeholder="重抓 N 天前（0=不重抓）"
+                />
+              </Space>
+              <Space wrap>
+                <Button type="primary" loading={!!webSync?.running} onClick={startWebSync}>
+                  开始同步官方文档
+                </Button>
+                <Popconfirm title="清空已抓取的官方文档？" onConfirm={resetWeb} okText="清空" cancelText="取消">
+                  <Button danger>清空官方文档</Button>
+                </Popconfirm>
+              </Space>
+              {webSync?.running && (
+                <Alert
+                  type="info"
+                  showIcon
+                  message={`同步中 ${webSync?.progress?.done ?? 0}/${webSync?.progress?.total ?? 0} · 已更新 ${webSync?.progress?.changed ?? 0} · 失败 ${webSync?.progress?.failed ?? 0}`}
+                />
+              )}
+              {webSync?.error && <Alert type="error" showIcon message={webSync.error} />}
+              {webSync?.result && (
+                <div className="text-sub" style={{ fontSize: 11 }}>
+                  上次同步：发现 {webSync.result.discovered} 篇 · 抓取 {webSync.result.fetched} 篇 · 更新{' '}
+                  {webSync.result.changed} 篇 · 新增块 {webSync.result.chunks} · 文档总量 {webSync.result.docsTotal} ·
+                  知识块 {webSync.result.chunksTotal} · 耗时 {webSync.result.seconds}s
+                  {webSync.result.errors?.length ? ` · 错误 ${webSync.result.errors.length}` : ''}
+                </div>
+              )}
+              <div className="text-sub" style={{ fontSize: 11 }}>
+                中文源：help.zoho.com.cn；Desk / CRM 没有中文官方文档，自动使用英文源，回答时由模型翻译成中文。
+                首次同步建议先选 Desk + CRM、上限 300 篇，跑完再追加其他产品。
+              </div>
+            </Space>
+          </Card>
+
+          <Card size="small" title="私有 Desk 知识（可选 · 需要 OAuth）" style={{ borderRadius: 12, marginTop: 16 }}>
             <Space direction="vertical" style={{ width: '100%' }} size={10}>
               <Space wrap>
                 <Select

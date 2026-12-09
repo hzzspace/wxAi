@@ -40,6 +40,8 @@ from wxai_kb.zoho import build_sample_chunks
 state: dict[str, Any] = {}
 log = logging.getLogger("wxai.kb")
 UPLOAD_FILE = Path(__file__).resolve().parent / "data" / "uploads.jsonl"
+WEB_FILE = Path(__file__).resolve().parent / "data" / "webdocs.jsonl"
+WEB_STATE = Path(__file__).resolve().parent / "data" / "webdocs_state.json"
 ZOHO_FILE = Path(__file__).resolve().parent / "data" / "zoho.json"
 
 
@@ -84,6 +86,61 @@ def _append_uploaded(chunks) -> None:
     with UPLOAD_FILE.open("a", encoding="utf-8") as f:
         for c in chunks:
             f.write(json.dumps({"id": c.id, "text": c.text, "meta": c.meta}, ensure_ascii=False) + "\n")
+
+
+def _load_web() -> list:
+    from wxai_kb.chunk import Chunk
+
+    out = []
+    if not WEB_FILE.exists():
+        return out
+    try:
+        for line in WEB_FILE.read_text("utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            d = json.loads(line)
+            out.append(Chunk(id=d["id"], text=d["text"], meta=d.get("meta", {})))
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def _append_web(chunks) -> None:
+    WEB_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with WEB_FILE.open("a", encoding="utf-8") as f:
+        for c in chunks:
+            f.write(json.dumps({"id": c.id, "text": c.text, "meta": c.meta}, ensure_ascii=False) + "\n")
+
+
+def _rewrite_web(retriever) -> None:
+    """把内存里所有官方文档块重写回文件，避免重复追加导致无限膨胀。"""
+    try:
+        rows = [
+            c
+            for c in getattr(retriever, "_by_id", {}).values()
+            if (c.meta or {}).get("source") == "zoho-docs"
+        ]
+        WEB_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = WEB_FILE.with_suffix(".tmp")
+        with tmp.open("w", encoding="utf-8") as f:
+            for c in rows:
+                f.write(json.dumps({"id": c.id, "text": c.text, "meta": c.meta}, ensure_ascii=False) + "\n")
+        tmp.replace(WEB_FILE)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("官方文档索引重写失败：%s", exc)
+
+
+def _load_web_state() -> dict:
+    try:
+        return json.loads(WEB_STATE.read_text("utf-8"))
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _save_web_state(state_json: dict) -> None:
+    WEB_STATE.parent.mkdir(parents=True, exist_ok=True)
+    WEB_STATE.write_text(json.dumps(state_json, ensure_ascii=False), "utf-8")
 
 
 def _build_generator():
@@ -134,6 +191,7 @@ def reload(use_samples: bool = True) -> None:
     if use_samples:
         retriever.add_chunks(build_sample_chunks())
     retriever.add_chunks(_load_uploaded())
+    retriever.add_chunks(_load_web())
     state["retriever"] = retriever
     state["synced_at"] = datetime.now(timezone.utc)
     state["model"] = {
@@ -528,6 +586,116 @@ def sync_zoho(req: ZohoSyncRequest):
 
     threading.Thread(target=_run, name="wxai-zoho-sync", daemon=True).start()
     return {"started": True}
+
+
+# ---------------------------------------------------------------------------
+# Zoho 官方公开文档同步（无需 OAuth，推荐）
+# ---------------------------------------------------------------------------
+
+
+class WebSyncRequest(BaseModel):
+    products: list[str] = Field(default_factory=lambda: ["desk", "crm"])
+    locale: str = "auto"  # auto / zh / en
+    limit: int = 300
+    refresh_days: int = 0  # >0 时重新抓取 N 天前的文档，用于发现更新
+
+
+@app.get("/sync/web/status")
+def web_status():
+    retriever = state.get("retriever")
+    chunk_total = sum(
+        1
+        for c in getattr(retriever, "_by_id", {}).values()
+        if (c.meta or {}).get("source") == "zoho-docs"
+    )
+    return state.get("websync") or {
+        "running": False,
+        "result": None,
+        "docs": len(_load_web_state()),
+        "chunks": chunk_total,
+    }
+
+
+@app.post("/sync/web")
+def sync_web(req: WebSyncRequest):
+    if (state.get("websync") or {}).get("running"):
+        raise HTTPException(409, "官方文档同步进行中")
+    from wxai_kb.webdocs import ZohoDocsCrawler, docs_to_chunks, seeds_for
+
+    products = [p.strip().lower() for p in req.products if p.strip()]
+    if not products:
+        raise HTTPException(400, "至少选择一个产品")
+    seeds = seeds_for(products, req.locale)
+    if not seeds:
+        raise HTTPException(400, "这些产品没有可用的文档源")
+
+    state["websync"] = {
+        "running": True,
+        "startedAt": time.time(),
+        "products": products,
+        "locale": req.locale,
+        "progress": {"done": 0, "total": 0},
+        "result": None,
+    }
+
+    def _progress(prog: dict) -> None:
+        cur = state.get("websync") or {}
+        cur["progress"] = prog
+        state["websync"] = cur
+
+    def _run() -> None:
+        try:
+            crawler = ZohoDocsCrawler()
+            state_json = _load_web_state()
+            docs, report = crawler.sync(
+                seeds,
+                state_json,
+                limit=max(1, min(req.limit, 5000)),
+                refresh_days=max(0, req.refresh_days),
+                progress=_progress,
+            )
+            chunks = docs_to_chunks(docs)
+            report.chunks = len(chunks)
+            retriever: HybridRetriever = state["retriever"]
+            retriever.add_chunks(chunks)
+            _append_web(chunks)
+            _rewrite_web(retriever)
+            _save_web_state(state_json)
+            state["synced_at"] = datetime.now(timezone.utc)
+            state["engine"].kb_synced_at = state["synced_at"]
+            total_chunks = sum(
+                1 for c in getattr(retriever, "_by_id", {}).values() if (c.meta or {}).get("source") == "zoho-docs"
+            )
+            state["websync"] = {
+                "running": False,
+                "finishedAt": time.time(),
+                "products": products,
+                "locale": req.locale,
+                "progress": {"done": report.fetched, "total": report.fetched},
+                "result": {**report.as_dict(), "chunksTotal": total_chunks, "docsTotal": len(state_json)},
+            }
+            log.info("官方文档同步完成：%s", report.as_dict())
+        except Exception as exc:  # noqa: BLE001
+            log.exception("官方文档同步失败")
+            state["websync"] = {
+                "running": False,
+                "finishedAt": time.time(),
+                "error": str(exc)[:500],
+            }
+
+    threading.Thread(target=_run, name="wxai-web-sync", daemon=True).start()
+    return {"started": True, "seeds": seeds}
+
+
+@app.post("/sync/web/reset")
+def web_reset():
+    for p in (WEB_FILE, WEB_STATE):
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+    reload(use_samples=bool(state.get("use_samples", False)))
+    return {"ok": True}
 
 
 # ---------------------------------------------------------------------------

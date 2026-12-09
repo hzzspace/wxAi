@@ -103,7 +103,8 @@ class IntentRouter:
     ORDER = re.compile(r"(订单|物流|快递|发货|运单|order|shipment|tracking|delivery)", re.IGNORECASE)
     TICKET = re.compile(r"(工单|ticket|case\s*(?:no|id|#)|case\s+#)", re.IGNORECASE)
     HOWTO = re.compile(
-        r"(怎么|如何|报错|失败|设置|配置|导入|导出|同步|权限|API|error|how\s+to|setup|configure|integrat)",
+        r"(怎么|如何|报错|失败|设置|配置|导入|导出|同步|权限|API|error|how\s+to|setup|configure|integrat|"
+        r"有哪些|是什么|什么是|什么意思|区别|介绍|支持哪些|能不能|可以吗)",
         re.IGNORECASE,
     )
 
@@ -148,6 +149,10 @@ class IntentRouter:
         if m:
             sku = self.SKU.search(q)
             return RouteResult(Intent.STOCK, entity_id=sku.group(1) if sku else "", matched=m.group(0))
+
+        # 「怎么合并工单 / 如何配置分配规则」是知识问答，不是查单号
+        if self.HOWTO.search(q) and not self.ORDER_ID.search(q) and not self.TICKET_ID.search(q):
+            return RouteResult(Intent.HOWTO, matched="howto")
 
         m = self.ORDER.search(q)
         if m:
@@ -292,6 +297,17 @@ def _focus_clause(question: str, sentence: str) -> str:
 def _query_units(query: str) -> set[str]:
     """中文字 + 英文词，用于抽取式打分（比 bigram 稳）。"""
     return {t for t in re.findall(r"[a-zA-Z0-9]{2,}|[\u4e00-\u9fff]", query.lower())}
+
+
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _needs_translation(question: str, text: str) -> bool:
+    """中文问题 + 纯英文证据时，跳过抽取式，交给模型翻译后回答。"""
+    if not _CJK_RE.search(question):
+        return False
+    cjk = len(_CJK_RE.findall(text))
+    return cjk / max(1, len(text)) < 0.15
 
 
 def extractive_answer(
@@ -447,20 +463,14 @@ class AnswerEngine:
 
         hits = self._search(question)
 
-        # 产品实体隔离：问 CRM 时，不允许用 Desk 的文档来回答（反之亦然）
+        # 产品实体隔离：问 CRM 时优先只用提到 CRM 的文档；
+        # 若没有任何一篇显式提到产品名（官方文档常用「Desk」简称），
+        # 保留原检索结果，避免误转人工。
         entities = product_entities(question)
         if entities:
-            hits = [h for h in hits if all(self._mentions(h, e) for e in entities)]
-            if not hits:
-                return self._simple(
-                    "handoff",
-                    HANDOFF_TEXT,
-                    intent,
-                    "T0",
-                    route=base_route,
-                    issues=["entity_mismatch"],
-                    tag=False,
-                )
+            filtered = [h for h in hits if all(self._mentions(h, e) for e in entities)]
+            if filtered:
+                hits = filtered
 
         if not hits or hits[0].score < self.min_evidence:
             return self._simple(
@@ -476,7 +486,7 @@ class AnswerEngine:
 
         evidence = "\n\n".join(h.text for h in hits[:3])
         top_score = hits[0].score
-        citations = [h.citation() for h in hits[:3]]
+        citations = self._dedupe_citations([h.citation() for h in hits[:3]])
 
         # T1：模板槽位（价格/退款/时效/保修）
         if intent in TEMPLATES:
@@ -505,7 +515,7 @@ class AnswerEngine:
 
         # T2：抽取式（步骤/FAQ）
         extracted, hit = extractive_answer(question, hits)
-        if extracted:
+        if extracted and not _needs_translation(question, extracted):
             verdict = self.verifier.verify(question, extracted, evidence)
             if verdict.ok:
                 text = apply_ai_tag(
@@ -701,9 +711,27 @@ class AnswerEngine:
             self._tagged_convs.add(conv_id)
 
     @staticmethod
+    def _dedupe_citations(items: list[dict]) -> list[dict]:
+        out: list[dict] = []
+        seen: set[str] = set()
+        for c in items:
+            key = (c.get("url") or "") + "|" + (c.get("title") or "")
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(c)
+        return out
+
+    @staticmethod
     def _mentions(hit: RetrievedChunk, entity: str) -> bool:
         e = entity.casefold()
-        return e in hit.text.casefold() or e in hit.title.casefold()
+        hay = (hit.text + "\n" + hit.title).casefold()
+        if e in hay:
+            return True
+        short = e.replace("zoho ", "").strip()
+        if short and short != e:
+            return re.search(rf"(?<![a-z0-9]){re.escape(short)}(?![a-z0-9])", hay) is not None
+        return False
 
     @staticmethod
     def _is_refusal(text: str) -> bool:

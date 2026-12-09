@@ -609,3 +609,30 @@ Token Plan 不提供向量模型，因此默认走：
 
 申请 OAuth 时的 scope 已在服务端固定为：
 `Desk.basic.READ, Desk.articles.READ, ZohoCRM.modules.READ, ZohoCRM.settings.READ`。
+
+### 16.5 Zoho 官方公开文档同步（推荐，无需 OAuth）
+
+代理/服务商场景只需要 Zoho 的公开帮助文档，不需要客户企业的 Desk 私有数据，因此新增了免 OAuth 的抓取通道：
+
+| 来源 | 地址 | 说明 |
+|---|---|---|
+| 中文 | `help.zoho.com.cn/portal/zh/kb/zoho-help-center/<product>` | Books / Invoice / Inventory / People / Projects / Mail 等 18 个产品 |
+| 英文 | `help.zoho.com/portal/en/kb/<product>` | 全产品，Desk / CRM 只有英文 |
+
+实现（`kb/wxai_kb/webdocs.py`）：
+
+1. 用 `bingbot` UA 获取服务端渲染 HTML（普通 UA 只有 JS 外壳）。
+2. 并发 BFS 分类页，遇到文章链接即视为叶子，收集 `/articles/` URL。
+3. 文章页取正文容器 → 纯文本 → 语义分块（600 字、80 重叠）。
+4. `kb/data/webdocs_state.json` 记录内容哈希，增量同步只处理新增/变化；`refresh_days` 可定期重抓发现更新。
+5. 限速 0.12s/请求、4 并发、失败重试 2 次；只访问 `/portal/` 帮助页。
+
+控制台「Zoho 官方文档同步」可选产品、语言、本次上限、重抓天数；同步过程中显示分类数、已发现文章数、抓取进度。实测 Desk：发现 886 篇，抓取 40 篇生成 638 个知识块，0 失败；全量约 12~15 分钟，可分批跑。
+
+注意：中文帮助中心不少文章以截图/视频为主，纯文本很短；Desk/CRM 没有中文官方文档。对中文客户，Desk/CRM 用英文证据 + T3 受控生成翻成中文（`_needs_translation` 在 T2 前拦截纯英文摘录），引用仍指向官方英文原文。
+
+### 16.6 检索路由修正
+
+- 「怎么合并工单 / 有哪些状态」不再被当成查单号，走知识问答；只有带单号或明确「我的工单/进度」才转工单查询。
+- 产品实体从「硬过滤」改为「优先过滤」：没有文档显式写「Zoho Desk」但写了「Desk」时仍可回答，避免误转人工。
+- 同一文档多个分块命中时引用去重。
