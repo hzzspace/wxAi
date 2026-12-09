@@ -27,6 +27,9 @@ $py = "D:\python\python.exe"
 if (-not (Test-Path $py)) { $py = (Get-Command python -ErrorAction SilentlyContinue).Source }
 if (-not $py) { throw "找不到 python，请修改脚本里的 `$py" }
 
+# 知识库新鲜度：超过 24 小时才强制转人工，避免测试期间全部 handoff
+$env:WXAI_FRESHNESS_MINUTES = "1440"
+
 function Test-Port([int]$port) {
     return [bool](Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)
 }
