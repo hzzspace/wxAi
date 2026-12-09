@@ -86,6 +86,7 @@ export default function FrameView({ device }: { device: string }) {
           hardwareAcceleration: 'prefer-hardware',
         });
         needKey = true;
+        lastSeq = -1;
         console.info('[preview] H.264 decoder', cfg.codec, cfg.width, cfg.height);
       } catch (e) {
         console.warn('[preview] configure failed', e);
