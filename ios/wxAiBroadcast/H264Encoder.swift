@@ -64,14 +64,14 @@ final class H264Encoder {
 
         let pts = presentationTime.isValid ? presentationTime
             : CMTime(seconds: CACurrentMediaTime(), preferredTimescale: 600)
-        VTCompressionSessionEncodeFrameWithOutputHandler(
+        VTCompressionSessionEncodeFrame(
             session,
             imageBuffer: pixelBuffer,
             presentationTimeStamp: pts,
             duration: .invalid,
             frameProperties: nil,
-            sourceFrameRefcon: nil,
-            outputHandler: { [weak self] status, _, sampleBuffer in
+            infoFlagsOut: nil,
+            outputHandler: { [weak self] (status: OSStatus, _: VTEncodeInfoFlags, sampleBuffer: CMSampleBuffer?) in
                 guard let self else { return }
                 self.lock.lock()
                 self.inFlight = false
