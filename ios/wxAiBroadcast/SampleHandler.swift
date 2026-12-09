@@ -1,6 +1,8 @@
 import ReplayKit
 import CoreImage
 import CoreGraphics
+import CoreMedia
+import CoreVideo
 import UIKit
 import ImageIO
 
@@ -210,7 +212,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
                 kCVPixelBufferWidthKey as String: w,
                 kCVPixelBufferHeightKey as String: h,
-                kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+                kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
             ]
             var p: CVPixelBufferPool?
             CVPixelBufferPoolCreate(kCFAllocatorDefault, nil, attrs as CFDictionary, &p)

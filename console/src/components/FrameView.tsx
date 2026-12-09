@@ -131,6 +131,8 @@ export default function FrameView({ device }: { device: string }) {
 
     const connect = () => {
       if (!alive) return;
+      lastSeq = -1;
+      needKey = true;
       const proto = location.protocol === 'https:' ? 'wss' : 'ws';
       ws = new WebSocket(`${proto}://${location.host}/ws/ios/preview?device=${encodeURIComponent(device)}`);
       ws.binaryType = 'blob';

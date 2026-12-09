@@ -1,6 +1,7 @@
 import Foundation
 import CoreMedia
 import CoreVideo
+import QuartzCore
 import VideoToolbox
 
 /// H.264 硬编码（VideoToolbox）。输出 AVCC（4 字节长度前缀的 NAL），
@@ -46,7 +47,6 @@ final class H264Encoder {
             kVTCompressionPropertyKey_MaxKeyFrameInterval: max(1, fps * 2),
             kVTCompressionPropertyKey_ExpectedFrameRate: fps,
             kVTCompressionPropertyKey_AverageBitRate: bitrate,
-            kVTCompressionPropertyKey_DataRateLimits: [bitrate / 8, 1] as CFArray,
         ]
         VTSessionSetProperties(session, propertyDictionary: properties as CFDictionary)
         VTCompressionSessionPrepareToEncodeFrames(session)
@@ -62,7 +62,6 @@ final class H264Encoder {
         inFlight = true
         lock.unlock()
 
-        var flags: VTEncodeInfoFlags = []
         let pts = presentationTime.isValid ? presentationTime
             : CMTime(seconds: CACurrentMediaTime(), preferredTimescale: 600)
         VTCompressionSessionEncodeFrame(
@@ -72,7 +71,7 @@ final class H264Encoder {
             duration: .invalid,
             frameProperties: nil,
             sourceFrameRefcon: nil,
-            infoFlagsOut: &flags
+            infoFlagsOut: nil
         ) { [weak self] status, _, sampleBuffer in
             guard let self else { return }
             self.lock.lock()
@@ -117,7 +116,7 @@ final class H264Encoder {
             totalLengthOut: &total, dataPointerOut: &ptr
         )
         guard st == noErr, let p = ptr, total > 0 else { return }
-        let data = Data(bytes: p, count: total)
+        let data = Data(bytes: UnsafeRawPointer(p), count: total)
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let ms = pts.isValid ? Int64(pts.seconds * 1000) : Int64(Date().timeIntervalSince1970 * 1000)
         onPacket?(data, isKey, ms)
