@@ -163,9 +163,41 @@ def _ios_slot(device: str) -> dict[str, Any]:
             "subs": set(),
             "ws": None,
             "config": {},
+            "video": b"",
+            "videoMeta": {},
+            "videoConfig": "",
+            "videoAt": 0.0,
         }
         IOS_DEVICES[device] = slot
     return slot
+
+
+def _push_preview(slot: dict[str, Any], item: Any, kind: str = "video", key: bool = False) -> None:
+    """把预览数据推给控制台。JPEG/配置只保留最新，视频帧满队列时丢非关键帧。"""
+    for q in list(slot.get("subs") or ()):
+        if kind in ("jpeg", "config"):
+            try:
+                while True:
+                    q.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+            try:
+                q.put_nowait(item)
+            except asyncio.QueueFull:
+                pass
+            continue
+        try:
+            q.put_nowait(item)
+        except asyncio.QueueFull:
+            if key:
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+                try:
+                    q.put_nowait(item)
+                except asyncio.QueueFull:
+                    pass
 
 ROOT = Path(__file__).resolve().parents[2]
 AGENT_DIR = ROOT / "agent-pc"
@@ -613,7 +645,18 @@ async def ios_frame_ws(ws: WebSocket):
             meta: dict[str, Any] = {}
             raw_bytes = packet.get("bytes")
             if raw_bytes:
-                # 二进制帧：WXF1 + seq(u32) + ts(u64) + w(u32) + h(u32) + JPEG
+                # H.264: WXH1 + seq(u32) + ts(u64) + w(u32) + h(u32) + flags(u32) + AVCC
+                if len(raw_bytes) > 28 and raw_bytes[:4] == b"WXH1":
+                    vseq, vts, vw, vh, vflags = struct.unpack_from("<IQIII", raw_bytes, 4)
+                    key = bool(vflags & 1)
+                    slot["video"] = raw_bytes
+                    slot["videoMeta"] = {
+                        "seq": vseq, "ts": vts, "width": vw, "height": vh, "key": key, "codec": "h264"
+                    }
+                    slot["videoAt"] = time.time()
+                    _push_preview(slot, raw_bytes, "video", key=key)
+                    continue
+                # JPEG: WXF1 + seq(u32) + ts(u64) + w(u32) + h(u32) + JPEG
                 if len(raw_bytes) > 24 and raw_bytes[:4] == b"WXF1":
                     seq, ts, w, h = struct.unpack_from("<IQII", raw_bytes, 4)
                     meta = {"seq": seq, "ts": ts, "width": w, "height": h}
@@ -622,6 +665,10 @@ async def ios_frame_ws(ws: WebSocket):
                 try:
                     msg = json.loads(packet["text"])
                 except json.JSONDecodeError:
+                    continue
+                if msg.get("type") == "video-config":
+                    slot["videoConfig"] = packet["text"]
+                    _push_preview(slot, packet["text"], "config")
                     continue
                 if msg.get("type") != "frame":
                     continue
@@ -642,12 +689,7 @@ async def ios_frame_ws(ws: WebSocket):
             slot["jpeg"] = jpeg
             slot["meta"] = meta
             slot["receivedAt"] = time.time()
-            # 推给控制台预览订阅者（二进制 JPEG，队列满就丢旧帧，保证只显示最新）
-            for q in list(slot.get("subs") or ()):
-                try:
-                    q.put_nowait(jpeg)
-                except asyncio.QueueFull:
-                    pass
+            _push_preview(slot, jpeg, "jpeg")
             await hub.broadcast(
                 "ios",
                 {"device": device, **meta, "bytes": len(jpeg), "receivedAt": IOS_LATEST["receivedAt"]},
@@ -666,18 +708,25 @@ async def ios_preview_ws(ws: WebSocket):
     await ws.accept()
     device = ws.query_params.get("device", "iphone12")
     slot = _ios_slot(device)
-    q: asyncio.Queue = asyncio.Queue(maxsize=1)
+    q: asyncio.Queue = asyncio.Queue(maxsize=16)
     slot.setdefault("subs", set()).add(q)
 
     def pack(jpeg: bytes) -> bytes:
         return b"WXP1" + struct.pack("<Q", int(time.time() * 1000)) + jpeg
 
     try:
+        if slot.get("videoConfig"):
+            await ws.send_text(slot["videoConfig"])
         if slot.get("jpeg"):
             await ws.send_bytes(pack(slot["jpeg"]))
         while True:
-            jpeg = await q.get()
-            await ws.send_bytes(pack(jpeg))
+            item = await q.get()
+            if isinstance(item, str):
+                await ws.send_text(item)
+            elif isinstance(item, (bytes, bytearray)) and bytes(item[:4]) == b"WXH1":
+                await ws.send_bytes(bytes(item))
+            else:
+                await ws.send_bytes(pack(bytes(item)))
     except (WebSocketDisconnect, RuntimeError):
         pass
     except Exception:  # noqa: BLE001
@@ -690,12 +739,14 @@ class FrameConfig(BaseModel):
     fps: int | None = None
     maxWidth: int | None = None
     jpegQuality: float | None = None
+    codec: str | None = None
+    bitrate: int | None = None
 
 
 @app.get("/api/v1/ios/{device}/config")
 async def ios_config_get(device: str):
     slot = _ios_slot(device)
-    cfg = {"fps": 30, "maxWidth": 600, "jpegQuality": 0.52}
+    cfg = {"fps": 30, "maxWidth": 600, "jpegQuality": 0.52, "codec": "h264", "bitrate": 0}
     cfg.update(slot.get("config") or {})
     return {"code": 0, "data": cfg}
 
@@ -711,6 +762,10 @@ async def ios_config_set(device: str, body: FrameConfig):
             cfg["maxWidth"] = max(320, min(int(val), 720))
         elif key == "jpegQuality":
             cfg["jpegQuality"] = max(0.2, min(float(val), 0.9))
+        elif key == "codec":
+            cfg["codec"] = "jpeg" if str(val).lower() == "jpeg" else "h264"
+        elif key == "bitrate":
+            cfg["bitrate"] = max(800_000, min(int(val), 12_000_000))
     slot["config"] = cfg
     ws = slot.get("ws")
     if ws is not None:

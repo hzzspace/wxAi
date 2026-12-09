@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react';
 
-/** 通过 WebSocket 接收二进制 JPEG，直接画到 canvas，避免 HTTP 轮询的卡顿。 */
+/** 通过 WebSocket 接收帧：优先 H.264(WebCodecs)，兼容 JPEG 兜底。 */
 export default function FrameView({ device }: { device: string }) {
   const ref = useRef<HTMLCanvasElement>(null);
 
@@ -8,6 +8,126 @@ export default function FrameView({ device }: { device: string }) {
     let alive = true;
     let ws: WebSocket | undefined;
     let retry: ReturnType<typeof setTimeout> | undefined;
+    let decoder: any = null;
+    let needKey = true;
+    let lastSeq = -1;
+    let slow = 0;
+
+    const canvas = () => ref.current;
+    const drawBitmap = async (blob: Blob, ts: number) => {
+      if (ts && Date.now() - ts > 1500) {
+        slow += 1;
+        if (slow >= 3) {
+          slow = 0;
+          try {
+            ws?.close();
+          } catch {
+            /* noop */
+          }
+        }
+        return;
+      }
+      slow = 0;
+      try {
+        const bmp = await createImageBitmap(blob);
+        const c = canvas();
+        if (c) {
+          if (c.width !== bmp.width || c.height !== bmp.height) {
+            c.width = bmp.width;
+            c.height = bmp.height;
+          }
+          c.getContext('2d', { alpha: false })?.drawImage(bmp, 0, 0);
+        }
+        bmp.close();
+      } catch {
+        /* skip */
+      }
+    };
+
+    const setupDecoder = (cfg: any) => {
+      const VD = (window as any).VideoDecoder;
+      if (!VD) {
+        console.warn('[preview] WebCodecs 不可用，请在设备页把画面编码切回 JPEG');
+        return;
+      }
+      try {
+        decoder?.close?.();
+      } catch {
+        /* noop */
+      }
+      try {
+        const bytes = Uint8Array.from(atob(cfg.description || ''), (ch) => ch.charCodeAt(0));
+        decoder = new VD({
+          output: (frame: any) => {
+            const c = canvas();
+            if (c) {
+              if (c.width !== frame.displayWidth || c.height !== frame.displayHeight) {
+                c.width = frame.displayWidth;
+                c.height = frame.displayHeight;
+              }
+              c.getContext('2d', { alpha: false })?.drawImage(frame, 0, 0);
+            }
+            frame.close();
+          },
+          error: () => {
+            decoder = null;
+            needKey = true;
+            try {
+              ws?.close();
+            } catch {
+              /* noop */
+            }
+          },
+        });
+        decoder.configure({
+          codec: cfg.codec,
+          description: bytes,
+          optimizeForLatency: true,
+          hardwareAcceleration: 'prefer-hardware',
+        });
+        needKey = true;
+        console.info('[preview] H.264 decoder', cfg.codec, cfg.width, cfg.height);
+      } catch (e) {
+        console.warn('[preview] configure failed', e);
+        decoder = null;
+      }
+    };
+
+    const handleVideo = async (blob: Blob) => {
+      const head = new DataView(await blob.slice(0, 28).arrayBuffer());
+      if (head.byteLength < 28) return;
+      const seq = head.getUint32(4, true);
+      if (seq <= lastSeq) return; // 乱序/重复
+      lastSeq = seq;
+      const ts = Number(head.getBigUint64(8, true));
+      const key = (head.getUint32(24, true) & 1) === 1;
+      if (!decoder) return;
+      if (needKey && !key) return;
+      if (decoder.decodeQueueSize > 12 && !key) return;
+      const data = await blob.slice(28).arrayBuffer();
+      try {
+        decoder.decode(
+          new (window as any).EncodedVideoChunk({
+            type: key ? 'key' : 'delta',
+            timestamp: ts * 1000,
+            data,
+          }),
+        );
+        if (key) needKey = false;
+      } catch {
+        /* drop */
+      }
+    };
+
+    const handleJpeg = async (blob: Blob) => {
+      const head = new Uint8Array(await blob.slice(0, 12).arrayBuffer());
+      if (head[0] === 0x57 && head[1] === 0x58 && head[2] === 0x50 && head[3] === 0x31) {
+        const ts = Number(new DataView(head.buffer).getBigUint64(4, true));
+        await drawBitmap(blob.slice(12), ts);
+      } else {
+        await drawBitmap(blob, 0);
+      }
+    };
 
     const connect = () => {
       if (!alive) return;
@@ -16,70 +136,37 @@ export default function FrameView({ device }: { device: string }) {
       ws.binaryType = 'blob';
       let decoding = false;
       let pending: Blob | null = null;
-      let slow = 0;
-
-      const parse = async (blob: Blob): Promise<{ img: Blob; ts: number }> => {
-        if (blob.size < 12) return { img: blob, ts: 0 };
-        const head = new Uint8Array(await blob.slice(0, 12).arrayBuffer());
-        if (head[0] === 0x57 && head[1] === 0x58 && head[2] === 0x50 && head[3] === 0x31) {
-          const dv = new DataView(head.buffer);
-          return { img: blob.slice(12), ts: Number(dv.getBigUint64(4, true)) };
-        }
-        return { img: blob, ts: 0 };
-      };
-
-      const draw = async (blob: Blob) => {
-        try {
-          const bmp = await createImageBitmap(blob);
-          const c = ref.current;
-          if (c) {
-            if (c.width !== bmp.width || c.height !== bmp.height) {
-              c.width = bmp.width;
-              c.height = bmp.height;
-            }
-            c.getContext('2d')?.drawImage(bmp, 0, 0);
-          }
-          bmp.close();
-        } catch {
-          /* skip broken frame */
-        }
-      };
-
-      const pump = async () => {
-        if (decoding) return;
-        decoding = true;
-        try {
-          while (alive && pending) {
-            const blob = pending;
-            pending = null;
-            const { img, ts } = await parse(blob);
-            if (ts && Date.now() - ts > 1500) {
-              // 显示链路已经积压：丢弃旧帧；连续积压就重连，直接从最新帧开始
-              slow += 1;
-              if (slow >= 3) {
-                slow = 0;
-                try {
-                  ws?.close();
-                } catch {
-                  /* noop */
-                }
-                return;
-              }
-              continue;
-            }
-            slow = 0;
-            await draw(img);
-          }
-        } finally {
-          decoding = false;
-        }
-      };
 
       ws.onmessage = (ev) => {
         if (!alive) return;
-        // 只保留最新一帧；解码慢时丢中间帧，避免越积越慢（20 秒延迟就是这么来的）
+        if (typeof ev.data === 'string') {
+          try {
+            const cfg = JSON.parse(ev.data);
+            if (cfg.type === 'video-config') setupDecoder(cfg);
+          } catch {
+            /* ignore */
+          }
+          return;
+        }
+        // 只保留最新一帧的 JPEG；H.264 若来不及解码，丢弃并等下一个关键帧
+        if (pending) needKey = true;
         pending = ev.data as Blob;
-        void pump();
+        if (decoding) return;
+        decoding = true;
+        (async () => {
+          while (alive && pending) {
+            const blob = pending;
+            pending = null;
+            const head = new Uint8Array(await blob.slice(0, 4).arrayBuffer());
+            const magic = String.fromCharCode(...head);
+            if (magic === 'WXH1') {
+              await handleVideo(blob);
+            } else {
+              await handleJpeg(blob);
+            }
+          }
+          decoding = false;
+        })();
       };
       ws.onclose = () => {
         if (alive) retry = setTimeout(connect, 700);
@@ -99,6 +186,11 @@ export default function FrameView({ device }: { device: string }) {
       if (retry) clearTimeout(retry);
       try {
         ws?.close();
+      } catch {
+        /* noop */
+      }
+      try {
+        decoder?.close?.();
       } catch {
         /* noop */
       }

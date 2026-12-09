@@ -83,7 +83,7 @@ export default function DeviceDetail() {
   const [features, setFeatures] = useState<Record<string, any>>({});
   const [logs, setLogs] = useState<any[]>([]);
   const [frameSrc, setFrameSrc] = useState('');
-  const [frameCfg, setFrameCfg] = useState<{ fps: number; maxWidth: number; jpegQuality: number }>({ fps: 30, maxWidth: 600, jpegQuality: 0.52 });
+  const [frameCfg, setFrameCfg] = useState<{ fps: number; maxWidth: number; jpegQuality: number; codec: string }>({ fps: 30, maxWidth: 600, jpegQuality: 0.52, codec: 'h264' });
   const frameUrlRef = useRef('');
 
   const loadStatus = () =>
@@ -290,6 +290,16 @@ export default function DeviceDetail() {
       <Divider style={{ margin: '8px 0' }} />
       <Space wrap size={8}>
         <span className="text-sub" style={{ fontSize: 12 }}>画面参数</span>
+        <Select
+          size="small"
+          value={frameCfg.codec || 'h264'}
+          style={{ width: 110 }}
+          onChange={(v) => setFrameCfg((c) => ({ ...c, codec: v }))}
+          options={[
+            { value: 'h264', label: 'H.264 流畅' },
+            { value: 'jpeg', label: 'JPEG 兜底' },
+          ]}
+        />
         <Select
           size="small"
           value={frameCfg.fps}

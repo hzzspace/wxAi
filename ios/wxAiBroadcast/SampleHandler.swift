@@ -19,12 +19,21 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var cfgFps = SharedConfig.fps
     private var cfgWidth = SharedConfig.maxWidth
     private var cfgQuality = SharedConfig.jpegQuality
+    private var cfgCodec = "h264"
+    private var cfgBitrate = 0
     private var sendingFrame = false
+    private let sendLock = NSLock()
+    private var h264: H264Encoder?
+    private var h264Key = ""
+    private var pool: CVPixelBufferPool?
+    private var poolW = 0
+    private var poolH = 0
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         SharedConfig.registerDefaults()
         SharedConfig.setStatus("ws", false)
         SharedConfig.setStatus("startedAt", Date().timeIntervalSince1970)
+        resetEncoder()
 
         guard let url = SharedConfig.frameURL else { return }
         let client = WSClient(url: url)
@@ -49,8 +58,17 @@ final class SampleHandler: RPBroadcastSampleHandler {
         if let v = obj["fps"] as? Int { cfgFps = max(1, min(v, 60)) }
         if let v = obj["maxWidth"] as? Int { cfgWidth = max(320, min(v, 720)) }
         if let v = obj["jpegQuality"] as? Double { cfgQuality = min(0.9, max(0.2, v)) }
+        if let v = obj["bitrate"] as? Int, v > 0 { cfgBitrate = min(12_000_000, max(800_000, v)) }
+        if let v = obj["codec"] as? String {
+            let next = v.lowercased() == "jpeg" ? "jpeg" : "h264"
+            if next != cfgCodec {
+                cfgCodec = next
+                resetEncoder()
+            }
+        }
         SharedConfig.setStatus("cfgFps", cfgFps)
         SharedConfig.setStatus("cfgWidth", cfgWidth)
+        SharedConfig.setStatus("cfgCodec", cfgCodec)
     }
 
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer, with sampleBufferType: RPSampleBufferType) {
@@ -88,6 +106,22 @@ final class SampleHandler: RPBroadcastSampleHandler {
             let outW = Int(image.extent.width.rounded())
             let outH = Int(image.extent.height.rounded())
 
+            // H.264 硬编码优先；初始化失败自动退回 JPEG。
+            if cfgCodec == "h264", let encoder = ensureEncoder(w: outW, h: outH),
+               let pb = makePixelBuffer(w: outW, h: outH) {
+                ciContext.render(
+                    image,
+                    to: pb,
+                    bounds: CGRect(x: 0, y: 0, width: outW, height: outH),
+                    colorSpace: CGColorSpaceCreateDeviceRGB()
+                )
+                encoder.encode(
+                    pixelBuffer: pb,
+                    presentationTime: CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+                )
+                return
+            }
+
             let quality = min(cfgQuality, highFps ? 0.45 : 0.52)
             let key = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
             guard let jpeg = ciContext.jpegRepresentation(
@@ -114,10 +148,19 @@ final class SampleHandler: RPBroadcastSampleHandler {
             put32(UInt32(outH))
             packet.append(jpeg)
 
-            guard !sendingFrame, let client = ws else { return }
+            guard let client = ws else { return }
+            sendLock.lock()
+            if sendingFrame {
+                sendLock.unlock()
+                return
+            }
             sendingFrame = true
+            sendLock.unlock()
             client.send(data: packet) { [weak self] in
-                self?.sendingFrame = false
+                guard let self else { return }
+                self.sendLock.lock()
+                self.sendingFrame = false
+                self.sendLock.unlock()
             }
             SharedConfig.setStatus("frameAt", Date().timeIntervalSince1970)
             SharedConfig.setStatus("width", outW)
@@ -127,7 +170,119 @@ final class SampleHandler: RPBroadcastSampleHandler {
         }
     }
 
+    // MARK: - H.264
+
+    private func resetEncoder() {
+        h264?.invalidate()
+        h264 = nil
+        h264Key = ""
+        pool = nil
+        poolW = 0
+        poolH = 0
+    }
+
+    private func ensureEncoder(w: Int, h: Int) -> H264Encoder? {
+        let fps = max(1, cfgFps)
+        let autoBitrate = Int(Double(w * h) * 0.09 * Double(fps))
+        let bitrate = min(8_000_000, max(1_000_000, cfgBitrate > 0 ? cfgBitrate : autoBitrate))
+        let key = "\(w)x\(h)@\(fps)#\(bitrate)"
+        if let enc = h264, h264Key == key { return enc }
+        resetEncoder()
+        guard let enc = H264Encoder(width: w, height: h, fps: fps, bitrate: bitrate) else {
+            cfgCodec = "jpeg"
+            SharedConfig.setStatus("codec", "jpeg")
+            return nil
+        }
+        enc.onConfig = { [weak self] avcc, codec in
+            self?.sendVideoConfig(avcc, codec: codec, w: w, h: h)
+        }
+        enc.onPacket = { [weak self] data, isKey, ts in
+            self?.sendVideoPacket(data, isKey: isKey, ts: ts, w: w, h: h)
+        }
+        h264 = enc
+        h264Key = key
+        return enc
+    }
+
+    private func makePixelBuffer(w: Int, h: Int) -> CVPixelBuffer? {
+        if pool == nil || poolW != w || poolH != h {
+            let attrs: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                kCVPixelBufferWidthKey as String: w,
+                kCVPixelBufferHeightKey as String: h,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+            ]
+            var p: CVPixelBufferPool?
+            CVPixelBufferPoolCreate(kCFAllocatorDefault, nil, attrs as CFDictionary, &p)
+            pool = p
+            poolW = w
+            poolH = h
+        }
+        guard let pool else { return nil }
+        var pb: CVPixelBuffer?
+        CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pb)
+        return pb
+    }
+
+    private func sendVideoConfig(_ avcc: Data, codec: String, w: Int, h: Int) {
+        guard let client = ws else { return }
+        let payload: [String: Any] = [
+            "type": "video-config",
+            "codec": codec,
+            "description": avcc.base64EncodedString(),
+            "width": w,
+            "height": h,
+        ]
+        if let d = try? JSONSerialization.data(withJSONObject: payload),
+           let s = String(data: d, encoding: .utf8) {
+            client.send(text: s)
+        }
+        SharedConfig.setStatus("videoCodec", codec)
+    }
+
+    private func sendVideoPacket(_ data: Data, isKey: Bool, ts: Int64, w: Int, h: Int) {
+        guard let client = ws else { return }
+        sendLock.lock()
+        if sendingFrame && !isKey {
+            sendLock.unlock()
+            return
+        }
+        sendingFrame = true
+        sendLock.unlock()
+
+        seq += 1
+        var packet = Data(capacity: 28 + data.count)
+        packet.append(contentsOf: Array("WXH1".utf8))
+        func put32(_ v: UInt32) {
+            var x = v.littleEndian
+            withUnsafeBytes(of: &x) { packet.append(contentsOf: $0) }
+        }
+        func put64(_ v: UInt64) {
+            var x = v.littleEndian
+            withUnsafeBytes(of: &x) { packet.append(contentsOf: $0) }
+        }
+        put32(UInt32(seq))
+        put64(UInt64(ts))
+        put32(UInt32(w))
+        put32(UInt32(h))
+        put32(isKey ? 1 : 0)
+        packet.append(data)
+
+        client.send(data: packet) { [weak self] in
+            guard let self else { return }
+            self.sendLock.lock()
+            self.sendingFrame = false
+            self.sendLock.unlock()
+        }
+        SharedConfig.setStatus("frameAt", Date().timeIntervalSince1970)
+        SharedConfig.setStatus("width", w)
+        SharedConfig.setStatus("height", h)
+        SharedConfig.setStatus("seq", seq)
+        SharedConfig.setStatus("codec", "h264")
+    }
+
     override func broadcastFinished() {
+        resetEncoder()
         ws?.disconnect()
         SharedConfig.setStatus("ws", false)
         SharedConfig.setStatus("stoppedAt", Date().timeIntervalSince1970)
