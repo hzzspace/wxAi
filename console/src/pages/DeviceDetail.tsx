@@ -83,11 +83,50 @@ export default function DeviceDetail() {
   const [features, setFeatures] = useState<Record<string, any>>({});
   const [logs, setLogs] = useState<any[]>([]);
   const [frameSrc, setFrameSrc] = useState('');
+  const [hdmi, setHdmi] = useState<any>(null);
+  const [hdmiScan, setHdmiScan] = useState<any[]>([]);
   const [frameCfg, setFrameCfg] = useState<{ fps: number; maxWidth: number; jpegQuality: number; codec: string }>({ fps: 30, maxWidth: 600, jpegQuality: 0.52, codec: 'h264' });
   const frameUrlRef = useRef('');
 
   const loadStatus = () =>
     fetch(`${API}/ios/${id}/status`).then((r) => r.json()).then((j) => setStatus(j.data)).catch(() => undefined);
+  const loadHdmi = () =>
+    fetch(`${API}/hdmi/status`).then((r) => r.json()).then((j) => setHdmi(j.data)).catch(() => undefined);
+  const scanHdmi = async () => {
+    try {
+      const r = await fetch(`${API}/hdmi/scan`, { method: 'POST' });
+      const j = await r.json();
+      setHdmiScan(j.data || []);
+      if (!(j.data || []).length) message.warning('没有检测到采集卡（需要 USB HDMI 采集卡）');
+      else message.success(`发现 ${j.data.length} 个采集设备`);
+    } catch {
+      message.error('扫描失败');
+    }
+  };
+  const startHdmi = async () => {
+    try {
+      const r = await fetch(`${API}/hdmi/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const j = await r.json();
+      setHdmi(j.data);
+      if (j.code === 0) message.success('HDMI 采集已启动');
+      else message.error(j.data?.error || '未找到采集卡');
+    } catch {
+      message.error('启动失败');
+    }
+  };
+  const stopHdmi = async () => {
+    try {
+      await fetch(`${API}/hdmi/stop`, { method: 'POST' });
+      message.success('HDMI 采集已停止');
+      loadHdmi();
+    } catch {
+      message.error('停止失败');
+    }
+  };
   const loadControl = () =>
     fetch(`${API}/control/status`).then((r) => r.json()).then((j) => setControl(j.data)).catch(() => undefined);
   const loadProfile = () =>
@@ -120,9 +159,11 @@ export default function DeviceDetail() {
     loadFeatures();
     loadLogs();
     loadFrameCfg();
+    loadHdmi();
     const t1 = setInterval(() => {
       loadStatus();
       loadControl();
+      loadHdmi();
     }, 2000);
     const t2 = setInterval(loadLogs, 5000);
     return () => {
@@ -269,6 +310,7 @@ export default function DeviceDetail() {
         ['PC ↔ ESP32（USB 串口）', !!esp32.connected, pcEspText],
         ['ESP32 ↔ iPhone（BLE HID）', esp32.ble === true, bleText],
         ['iPhone 键盘扩展', (status?.keyboardClients ?? 0) > 0, `${status?.keyboardClients ?? 0} 个`],
+        ['iPhone 投屏线（HDMI 采集）', !!hdmi?.running, hdmi?.running ? `${hdmi.source} · ${hdmi.width}×${hdmi.height}` : (hdmi?.error || '未检测到采集卡')],
       ].map(([label, ok, text]) => (
         <div key={String(label)} style={{ display: 'flex', justifyContent: 'space-between', padding: '6px 0' }}>
           <Space><Dot ok={!!ok} warn={label === 'ESP32 ↔ iPhone（BLE HID）' && esp32.ble == null} /> {label as string}</Space>
@@ -285,7 +327,18 @@ export default function DeviceDetail() {
         <Button size="small" icon={<FullscreenOutlined />} onClick={() => window.open(`${API}/ios/${id}/frame.jpg?t=${Date.now()}`, '_blank')}>
           查看大图
         </Button>
-        <Button size="small" icon={<ReloadOutlined />} onClick={() => { loadStatus(); loadProfile(); loadFeatures(); loadFrameCfg(); }}>刷新</Button>
+        <Button size="small" icon={<ReloadOutlined />} onClick={() => { loadStatus(); loadProfile(); loadFeatures(); loadFrameCfg(); loadHdmi(); }}>刷新</Button>
+      </Space>
+      <Space wrap style={{ marginTop: 8 }}>
+        <Button size="small" onClick={scanHdmi}>扫描采集卡</Button>
+        {hdmi?.running ? (
+          <Button size="small" danger onClick={stopHdmi}>关闭 HDMI</Button>
+        ) : (
+          <Button size="small" onClick={startHdmi}>启用 HDMI</Button>
+        )}
+        {hdmiScan.length > 0 && (
+          <Tag color="green">采集卡 #{hdmiScan[0].index} · {hdmiScan[0].width}×{hdmiScan[0].height}</Tag>
+        )}
       </Space>
       <Divider style={{ margin: '8px 0' }} />
       <Space wrap size={8}>

@@ -149,6 +149,25 @@ IOS_KEYBOARD: set[WebSocket] = set()
 # 多 iPhone：按 device 名分槽保存帧/状态/键盘客户端
 IOS_DEVICES: dict[str, dict[str, Any]] = {}
 
+# HDMI/UVC 采集（iPhone 投屏线 + USB 采集卡）；没有采集卡时保持关闭
+HDMI = None
+HDMI_DEVICE = os.environ.get("WXAI_HDMI_DEVICE", "iphone12")
+
+
+def _hdmi_on_frame(jpeg: bytes, meta: dict) -> None:
+    global IOS_FRAME_CONNECTED
+    device = str(meta.get("device") or HDMI_DEVICE)
+    ts = float(meta.get("receivedAt") or time.time())
+    slot = _ios_slot(device)
+    IOS_FRAME_CONNECTED = True
+    IOS_LATEST.clear()
+    IOS_LATEST.update({"device": device, "jpeg": jpeg, "meta": meta, "receivedAt": ts})
+    slot["jpeg"] = jpeg
+    slot["meta"] = meta
+    slot["receivedAt"] = ts
+    slot["frameConnected"] = True
+    _push_preview(slot, jpeg, "jpeg")
+
 
 def _ios_slot(device: str) -> dict[str, Any]:
     slot = IOS_DEVICES.get(device)
@@ -288,10 +307,33 @@ def make_log(level: str, node: str, msg: str, account: str = "胡了", device: s
 async def lifespan(app: FastAPI):
     # 不再生成任何模拟日志：日志只来自真实 agent 事件 / 人工操作
     task = asyncio.create_task(_esp32_loop())
+    asyncio.create_task(asyncio.to_thread(_hdmi_auto_start))
     try:
         yield
     finally:
         task.cancel()
+        if HDMI is not None:
+            try:
+                HDMI.stop()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _hdmi_auto_start() -> None:
+    global HDMI
+    if os.environ.get("WXAI_HDMI_AUTO", "1") == "0":
+        return
+    try:
+        from .hdmi_capture import from_env
+
+        cap = from_env(_hdmi_on_frame)
+        HDMI = cap
+        if cap.start():
+            print(f"[hdmi] 采集已启动：{cap.status()}", flush=True)
+        else:
+            print(f"[hdmi] 未找到采集设备：{cap.status().get('error')}", flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[hdmi] 启动失败：{exc}", flush=True)
 
 
 async def _esp32_loop() -> None:
@@ -777,6 +819,76 @@ async def ios_config_set(device: str, body: FrameConfig):
     return {"code": 0, "data": cfg}
 
 
+class HdmiStartBody(BaseModel):
+    source: str = ""
+    device: str = ""
+    fps: float = 0
+    quality: int = 0
+    max_side: int = 0
+
+
+@app.get("/api/v1/hdmi/status")
+def hdmi_status():
+    data = HDMI.status() if HDMI is not None else {
+        "running": False,
+        "source": None,
+        "device": HDMI_DEVICE,
+        "seq": 0,
+        "error": "未启动",
+    }
+    return {"code": 0, "data": data}
+
+
+@app.post("/api/v1/hdmi/start")
+def hdmi_start(body: HdmiStartBody):
+    global HDMI
+    from .hdmi_capture import HdmiCapture
+
+    if HDMI is not None and HDMI.running:
+        return {"code": 0, "data": HDMI.status()}
+    source = body.source or os.environ.get("WXAI_HDMI_SOURCE", "auto")
+    cap = HdmiCapture(
+        source=int(source) if str(source).isdigit() else source,
+        device=body.device or HDMI_DEVICE,
+        fps=body.fps or float(os.environ.get("WXAI_HDMI_FPS", "30")),
+        quality=body.quality or int(os.environ.get("WXAI_HDMI_QUALITY", "80")),
+        max_side=body.max_side or int(os.environ.get("WXAI_HDMI_MAX_SIDE", "1600")),
+        on_frame=_hdmi_on_frame,
+    )
+    ok = cap.start()
+    if ok:
+        HDMI = cap
+    return {"code": 0 if ok else 1, "data": cap.status()}
+
+
+@app.post("/api/v1/hdmi/stop")
+def hdmi_stop():
+    global HDMI, IOS_FRAME_CONNECTED
+    if HDMI is not None:
+        HDMI.stop()
+        HDMI = None
+    IOS_FRAME_CONNECTED = False
+    return {"code": 0, "data": {"running": False}}
+
+
+@app.post("/api/v1/hdmi/scan")
+def hdmi_scan():
+    try:
+        import cv2
+
+        from .hdmi_capture import _open_capture
+    except Exception as exc:  # noqa: BLE001
+        return {"code": 1, "error": f"缺少 opencv：{exc}"}
+    found = []
+    for idx in range(6):
+        cap, frame = _open_capture(cv2, idx)
+        if cap is not None and frame is not None:
+            found.append({"index": idx, "width": int(frame.shape[1]), "height": int(frame.shape[0])})
+        if cap is not None:
+            cap.release()
+    return {"code": 0, "data": found}
+
+
 @app.get("/api/v1/ios/status")
 async def ios_status():
     meta = IOS_LATEST.get("meta") or {}
@@ -787,6 +899,7 @@ async def ios_status():
             "frameConnected": IOS_FRAME_CONNECTED,
             "keyboardClients": len(IOS_KEYBOARD),
             "device": IOS_LATEST.get("device"),
+            "src": meta.get("src"),
             "seq": meta.get("seq"),
             "width": meta.get("width"),
             "height": meta.get("height"),
@@ -867,6 +980,7 @@ def _slot_summary(device: str, slot: dict[str, Any]) -> dict[str, Any]:
         "id": device,
         "frameConnected": bool(slot.get("frameConnected")),
         "keyboardClients": len(slot.get("keyboards") or []),
+        "src": meta.get("src"),
         "seq": meta.get("seq"),
         "width": meta.get("width"),
         "height": meta.get("height"),
