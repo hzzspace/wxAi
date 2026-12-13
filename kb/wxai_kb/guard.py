@@ -43,11 +43,19 @@ def check_answer(
         if n not in ctx_nums:
             v.append(Violation("numbers", f"数字 {n} 不在上下文中"))
 
-    # 2) 实体必须出现在上下文
+    # 2) 实体必须出现在上下文（允许官方文档常用简称：Zoho Desk -> Desk）
     ctx_fold = context.casefold()
     for e in entities:
-        if e and e.casefold() not in ctx_fold:
-            v.append(Violation("entities", f"实体 {e} 不在上下文中"))
+        if not e:
+            continue
+        full = e.casefold()
+        short = full.replace("zoho ", "").strip()
+        if full in ctx_fold:
+            continue
+        if short and short != full:
+            if re.search(rf"(?<![a-z0-9]){re.escape(short)}(?![a-z0-9])", ctx_fold):
+                continue
+        v.append(Violation("entities", f"实体 {e} 不在上下文中"))
 
     # 3) 承诺词
     for w in PROMISE_WORDS:

@@ -485,6 +485,13 @@ class AnswerEngine:
             )
 
         evidence = "\n\n".join(h.text for h in hits[:3])
+        # 官方文档常省略产品名；把元数据里的产品补进证据，
+        # 避免「Zoho Desk 怎么合并工单」被实体校验误判。
+        prods = {str((h.meta or {}).get("product") or "").lower() for h in hits[:3]}
+        if len(prods) == 1:
+            only = next(iter(prods))
+            if only in ("desk", "crm", "books", "invoice", "people", "projects", "mail"):
+                evidence = f"产品：Zoho {only.title()}\n\n{evidence}"
         top_score = hits[0].score
         citations = self._dedupe_citations([h.citation() for h in hits[:3]])
 
