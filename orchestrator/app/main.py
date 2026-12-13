@@ -730,8 +730,11 @@ async def ios_frame_ws(ws: WebSocket):
     slot["ws"] = ws
     IOS_FRAME_CONNECTED = True
     try:
-        if slot.get("config"):
-            await ws.send_text(json.dumps({"type": "config", **slot["config"]}, ensure_ascii=False))
+        try:
+            cfg = _ios_config(device).get("data") or {}
+            await ws.send_text(json.dumps({"type": "config", **cfg}, ensure_ascii=False))
+        except Exception:  # noqa: BLE001
+            pass
         while True:
             packet = await ws.receive()
             if packet.get("type") == "websocket.disconnect":
