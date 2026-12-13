@@ -43,3 +43,5 @@ tools/gh/
 Thumbs.db
 
 tmp-pair/
+
+agent-pc/runtime-test*.log
