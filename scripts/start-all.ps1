@@ -11,6 +11,7 @@
 param(
     [switch]$WithAgent,
     [switch]$Live,
+    [switch]$Calibrate,
     [switch]$Stop,
     [switch]$Status,
     [ValidateSet("pc", "ios_app")]
@@ -116,19 +117,25 @@ foreach ($s in $services) {
     Write-Host ("{0,-14} 启动中 PID {1}" -f $s.name, $p.Id) -ForegroundColor Cyan
 }
 
+if ($Calibrate) { $WithAgent = $true }
+
 if ($WithAgent) {
     if ($Device) { $env:WXAI_DEVICE = $Device }
     $cfg = Join-Path $root "agent-pc\config.json"
-    $args = @("-m", "agent.main", "--config", "config.json")
-    if (-not $Live) { $args += "--dry-run" }
-    $args += "run"
-    if ($Live) { $args += "--live" }
+    if ($Calibrate) {
+        $args = @("-m", "agent.main", "--config", "config.json", "run", "--calibrate")
+    } else {
+        $args = @("-m", "agent.main", "--config", "config.json")
+        if (-not $Live) { $args += "--dry-run" }
+        $args += "run"
+        if ($Live) { $args += "--live" }
+    }
     $out = Join-Path $runtime "agent.out.log"
     $err = Join-Path $runtime "agent.err.log"
     $p = Start-Process -FilePath $py -ArgumentList $args -WorkingDirectory (Join-Path $root "agent-pc") `
         -RedirectStandardOutput $out -RedirectStandardError $err -WindowStyle Hidden -PassThru
     $started += @{ name = "agent"; pid = $p.Id; url = ""; port = 0 }
-    Write-Host ("agent-pc      启动中 PID {0}（{1}）" -f $p.Id, $(if ($Live) { "LIVE" } else { "dry-run" })) -ForegroundColor Cyan
+    Write-Host ("agent-pc      启动中 PID {0}（{1}）" -f $p.Id, $(if ($Calibrate) { "CALIBRATE" } elseif ($Live) { "LIVE" } else { "dry-run" })) -ForegroundColor Cyan
 }
 
 if ($started.Count -eq 0) {

@@ -201,6 +201,23 @@ def cmd_run(cfg: AgentConfig, once: bool) -> int:
         start_control(link, calib, int(os.environ.get("WXAI_CONTROL_PORT", "8011")))
     except Exception as exc:  # noqa: BLE001
         log.warning("本地控制口未启动（不影响回复）：%s", exc)
+
+    if getattr(cfg, "calibrate", False):
+        log.info("校准模式：只打开串口与控制口，不轮询、不发送；完成校准后 Ctrl+C 退出")
+        try:
+            import time
+
+            while True:
+                time.sleep(1.0)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            try:
+                link.release_all()
+            except Exception:  # noqa: BLE001
+                pass
+        return 0
+
     if pipeline.events:
         esp32 = bool(getattr(link, "physical", False))
         ble = None
@@ -340,6 +357,7 @@ def main(argv: list[str] | None = None) -> int:
     pm.add_argument("--q", action="append", default=None, help="可重复，追加问题")
     pr = sub.add_parser("run", help="实机轮询")
     pr.add_argument("--live", action="store_true", help="真正发送（默认 dry-run）")
+    pr.add_argument("--calibrate", action="store_true", help="只开串口+控制口做指针校准，不轮询不发送")
     pr.add_argument("--once", action="store_true", help="只轮询一次")
     pr.add_argument("--device", choices=["ios_app"], default="ios_app", help="设备适配器（仅 iPhone）")
     sub.add_parser("inspect", help="巡检队列执行器（默认 dry-run）")
@@ -355,6 +373,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run is not None:
         cfg.dry_run = args.dry_run
     if getattr(args, "live", False):
+        cfg.dry_run = False
+    if getattr(args, "calibrate", False):
+        cfg.calibrate = True
+        # 校准需要真实串口；cmd_run 在启动控制口后直接阻塞，不会轮询/发送
         cfg.dry_run = False
     if getattr(args, "device", None):
         cfg.device = args.device

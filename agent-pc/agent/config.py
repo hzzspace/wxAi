@@ -70,6 +70,8 @@ class AgentConfig:
     # 仅 dry-run 自测：允许把自己的消息当作输入，验证 OCR→触发→Brain→护栏→模拟发送。
     # 真实发送模式（dry_run=false）下代码里强制忽略，绝不会自问自答。
     allow_self_dry_run: bool = _env("WXAI_ALLOW_SELF_DRY_RUN", "0") == "1"
+    # 校准模式：只开 ESP32 串口 + 本地控制口，不轮询、不发送
+    calibrate: bool = False
     respond_on_handoff: bool = _env("WXAI_SEND_HANDOFF", "0") == "1"
     log_level: str = field(default_factory=lambda: _env("WXAI_LOG_LEVEL", "INFO"))
 

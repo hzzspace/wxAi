@@ -1,0 +1,9 @@
+18:37:23 WARNING wxai.serial | DRY-RUN：不打开串口 COM5
+18:37:24 INFO  wxai | 设备：iPhone 瘦客户端；PC 负责 OCR/决策，回复走键盘扩展 + ESP32 回车
+18:37:24 INFO  wxai.control | 本地控制口就绪：http://127.0.0.1:8011（指针校准/反@）
+18:37:24 INFO  wxai | dry-run：iPhone 会话只记录不发送；请保持 iPhone 停在「固件群」
+18:37:24 INFO  wxai.pipeline | 开始轮询（dry_run=True, 账号=胡了）
+18:37:24 WARNING wxai.pipeline | 截图失败（窗口可能最小化）：iPhone 帧获取失败：HTTP Error 404: Not Found；2s 后重试
+18:37:26 WARNING wxai.pipeline | 截图失败（窗口可能最小化）：iPhone 帧获取失败：HTTP Error 404: Not Found；2s 后重试
+18:37:29 WARNING wxai.pipeline | 截图失败（窗口可能最小化）：iPhone 帧获取失败：HTTP Error 404: Not Found；2s 后重试
+18:37:31 WARNING wxai.pipeline | 截图失败（窗口可能最小化）：iPhone 帧获取失败：HTTP Error 404: Not Found；2s 后重试
