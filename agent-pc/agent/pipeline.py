@@ -82,6 +82,7 @@ class Pipeline:
     bucket: TokenBucket = field(init=False)
     last_group_at: dict[str, float] = field(default_factory=dict)
     consecutive_aborts: int = 0
+    queue: Any = None
 
     def __post_init__(self) -> None:
         self.bucket = TokenBucket(self.cfg.per_minute)
@@ -97,6 +98,17 @@ class Pipeline:
             self.dwell_seconds = float(getattr(self.cfg, "group_dwell_seconds", 25) or 25)
         except (TypeError, ValueError):
             self.dwell_seconds = 25.0
+        self._last_queue_poll = 0.0
+        self._last_mention = 0.0
+        self._last_rotate = 0.0
+        try:
+            from .inspector import QueueClient
+
+            base = getattr(self.cfg, "orchestrator_url", "")
+            if base:
+                self.queue = QueueClient(base, timeout=4.0)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("巡检队列客户端未启用：%s", exc)
 
     def _config_file_mtime(self) -> float:
         try:
@@ -325,17 +337,114 @@ class Pipeline:
         return {"ok": True, "decision": "answer", "quick": True, "answer": answer, "sent": sent, "traceId": trace_id}
 
     # ------------------------------------------------------------------ 循环
-    def _rotate_group(self) -> bool:
-        """切换到下一个白名单群（多群自动巡检）。"""
-        targets = self.registry.enabled
-        if len(targets) <= 1:
+    def _try_mention_entry(self) -> bool:
+        """列表页 @ 优先：扫描所有启用群，发现 @ 就直接进那个群。"""
+        nav = getattr(self.session, "navigate_to_mention", None)
+        if nav is None:
+            return False
+        names = [g.name for g in self.registry.enabled]
+        if not names:
+            return False
+        try:
+            got = nav(names)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("列表 @ 扫描失败：%s", exc)
+            return False
+        if not got:
+            return False
+        spec = self.registry.resolve_group(got)
+        if spec is None:
+            return False
+        self._current_group_id = spec.id
+        self._current_since = time.time()
+        self._last_nav = time.time()
+        log.info("列表 @ 优先：进入「%s」", spec.name)
+        return True
+
+    def _process_inspect_item(self) -> bool:
+        """执行控制台「巡检队列」里的一条 pending 任务。"""
+        if self.queue is None:
+            return False
+        now = time.time()
+        if now - self._last_queue_poll < 2.0:
+            return False
+        self._last_queue_poll = now
+        try:
+            item = self.queue.next_pending()
+        except Exception:  # noqa: BLE001
+            return False
+        if not item:
+            return False
+
+        qid = str(item.get("id") or "")
+        group = str(item.get("groupTitle") or item.get("groupId") or "")
+        spec = next(
+            (g for g in self.registry.enabled if g.name == group or g.name in group or group in g.name),
+            None,
+        )
+        if spec is None:
+            try:
+                self.queue.set_status(qid, "skipped", error="不在启用群列表")
+            except Exception:  # noqa: BLE001
+                pass
+            return True
+
+        try:
+            self.queue.set_status(qid, "running")
+            if not self.session.ensure_group(spec.name):
+                self.queue.set_status(qid, "skipped", error="未找到目标群")
+                return True
+            text = str(item.get("reply") or "").strip()
+            if not text:
+                answer = self.brain.ask(
+                    str(item.get("text") or ""),
+                    f"inspect:{qid}",
+                    group=spec.name,
+                    account=self.cfg.account_name,
+                )
+                if answer.get("decision") != "answer":
+                    self.queue.set_status(qid, "skipped", error=str(answer.get("decision") or "abstain"))
+                    return True
+                text = str(answer.get("text") or "").strip()
+            if not text:
+                self.queue.set_status(qid, "skipped", error="无可用回复")
+                return True
+
+            sender = str(item.get("sender") or "").strip()
+
+            class _Line:
+                pass
+
+            line = _Line()
+            line.sender = sender
+            answer = {"decision": "answer", "text": text, "tier": "INSPECT", "citations": []}
+            sent = self.session.send_answer(answer, spec.name, quote_line=line, style="at")
+            actual = str((sent or {}).get("text") or text)
+            self.queue.set_status(qid, "done", reply=actual)
+            self.stats.answered += 1
+            self._current_group_id = spec.id
             self._current_since = time.time()
+            log.info("巡检队列完成：%s ← %s", group, str(item.get("text") or "")[:40])
+            return True
+        except Exception as exc:  # noqa: BLE001
+            try:
+                self.queue.set_status(qid, "failed", error=str(exc)[:200])
+            except Exception:  # noqa: BLE001
+                pass
+            log.warning("巡检队列失败：%s", exc)
+            return True
+
+    def _rotate_group(self) -> bool:
+        """切换到下一个白名单群（多群自动巡检）；只有一个群时用于回到该群。"""
+        targets = self.registry.enabled
+        if not targets:
             return False
         nav = getattr(self.session, "navigate_to_group", None)
         if nav is None:
             return False
-        self._nav_idx = (self._nav_idx + 1) % len(targets)
-        target = targets[self._nav_idx]
+        if len(targets) > 1:
+            self._nav_idx = (self._nav_idx + 1) % len(targets)
+        target = targets[self._nav_idx % len(targets)]
         try:
             ok = bool(nav(target.name))
         except Exception as exc:  # noqa: BLE001
@@ -385,11 +494,20 @@ class Pipeline:
         title = self.session.title_text(frame)
         spec = self.registry.resolve_group(title)
         if spec is None:
-            # 不在白名单群：如果校准过指针，轮巡尝试进入下一个目标群
-            targets = self.registry.enabled
-            nav = getattr(self.session, "navigate_to_group", None)
-            if targets and nav is not None and time.time() - getattr(self, "_last_nav", 0.0) > 20:
-                self._last_nav = time.time()
+            now = time.time()
+            # 1) 列表页有 @：优先进入那个群
+            if now - self._last_mention > 10:
+                self._last_mention = now
+                if self._try_mention_entry():
+                    frame = self.session.fresh_frame()
+                    title = self.session.title_text(frame)
+                    spec = self.registry.resolve_group(title)
+            # 2) 控制台巡检队列
+            if spec is None and self._process_inspect_item():
+                return True
+            # 3) 多群轮巡
+            if spec is None and now - self._last_rotate > 20:
+                self._last_rotate = now
                 self._rotate_group()
                 frame = self.session.fresh_frame()
                 title = self.session.title_text(frame)
@@ -449,8 +567,13 @@ class Pipeline:
             target = line
             break
         if target is None:
-            # 当前群长时间没有新消息：多群模式切换到下一个群继续巡检
+            # 控制台巡检队列优先执行
+            if self._process_inspect_item():
+                return True
+            # 当前群长时间没有新消息：先看列表里有没有 @，再轮巡
             if self.dwell_seconds > 0 and time.time() - self._current_since >= self.dwell_seconds:
+                if self._try_mention_entry():
+                    return True
                 self._rotate_group()
             return False
 

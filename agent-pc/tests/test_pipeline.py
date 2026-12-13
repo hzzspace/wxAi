@@ -1,7 +1,7 @@
 import unittest
 
 from agent.config import AgentConfig
-from agent.groups import GroupSpec, QuickReply
+from agent.groups import GroupSpec, QuickReply, Registry
 from agent.ocr import ChatLine
 from agent.pipeline import AI_TAG, Pipeline, TokenBucket
 from agent.vision import Rect
@@ -27,6 +27,9 @@ class FakeSession:
     def __init__(self, fail=False):
         self.sent = []
         self.fail = fail
+
+    def ensure_group(self, name):
+        return True
 
     def send_answer(self, answer, group, quote_line=None, style=None):
         if self.fail:
@@ -132,6 +135,42 @@ class TestPipeline(unittest.TestCase):
         line = ChatLine("@胡了 版本", Rect(330, 300, 200, 20), False, 0.99)
         p.handle_quick(spec.quick_replies[0], spec, line)
         self.assertEqual(s.sent[0][1], "V1")
+
+
+class FakeQueue:
+    def __init__(self, item):
+        self.item = item
+        self.statuses = []
+
+    def next_pending(self):
+        return self.item
+
+    def set_status(self, qid, status, *, error="", reply=""):
+        self.statuses.append((status, error, reply))
+
+
+class TestInspectQueue(unittest.TestCase):
+    def _pipeline(self, item):
+        registry = Registry(strict=True, groups=[GroupSpec(id="g1", name="固件群", triggers=["@胡了"])])
+        s = FakeSession()
+        p = Pipeline(cfg(), s, FakeBrain(), registry=registry)
+        q = FakeQueue(item)
+        p.queue = q
+        return p, s, q
+
+    def test_process_pending_item_with_prefilled_reply(self):
+        item = {"id": "q1", "groupTitle": "固件群", "sender": "张三", "text": "@胡了 版本", "reply": "V2"}
+        p, s, q = self._pipeline(item)
+        self.assertTrue(p._process_inspect_item())
+        self.assertEqual(s.sent, [("固件群", "V2")])
+        self.assertEqual(q.statuses[-1][0], "done")
+
+    def test_skip_group_not_whitelisted(self):
+        item = {"id": "q2", "groupTitle": "陌生人", "sender": "李四", "text": "hi", "reply": "x"}
+        p, s, q = self._pipeline(item)
+        self.assertTrue(p._process_inspect_item())
+        self.assertEqual(s.sent, [])
+        self.assertEqual(q.statuses[-1][0], "skipped")
 
 
 if __name__ == "__main__":

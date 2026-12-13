@@ -391,6 +391,54 @@ class IosSession:
             return False
         return self.navigate_to_group(name)
 
+    def _to_conversation_list(self) -> bool:
+        title = self.title_text() or ""
+        if "微信" in title or "WeChat" in title:
+            return True
+        if not self._anchor("chatBack"):
+            return False
+        self._tap_anchor("chatBack")
+        time.sleep(0.7)
+        return True
+
+    def navigate_to_mention(self, names: list[str]) -> str | None:
+        """在会话列表里扫描带 @ 的群，优先进入。返回进入的群名。"""
+        names = [n for n in names if n]
+        if not names or not self._calib_obj().ready() or not self._anchor("chatBack"):
+            return None
+        if not self._to_conversation_list():
+            return None
+        frame = self.fresh_frame()
+        rows = sorted(self._ocr_region(frame, 0.05, 0.92), key=lambda tr: tr[1].y)
+
+        candidates: list[tuple[float, Rect, str]] = []
+        for name in names:
+            for text, rect in rows:
+                t = text.strip()
+                if name not in t or len(t) > 32:
+                    continue
+                preview = " ".join(
+                    tt
+                    for tt, rr in rows
+                    if 0 <= rr.y - (rect.y + rect.h) <= 110 and ("@" in tt or "＠" in tt)
+                )
+                if preview:
+                    candidates.append((rect.y, rect, name))
+        for _, rect, name in sorted(candidates, key=lambda x: x[0]):
+            if not self._tap_px(rect.cx, rect.cy):
+                continue
+            time.sleep(0.8)
+            actual = self.title_text() or ""
+            if name in actual or actual in name:
+                self._entry_trigger = True
+                self.prepare()
+                log.info("列表页检测到 @，优先进入「%s」", name)
+                return name
+            if self._anchor("chatBack"):
+                self._tap_anchor("chatBack")
+                time.sleep(0.6)
+        return None
+
     def navigate_to_group(self, name: str) -> bool:
         if not self._calib_obj().ready() or not self._anchor("chatBack"):
             return False
