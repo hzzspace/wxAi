@@ -85,7 +85,7 @@ export default function DeviceDetail() {
   const [frameSrc, setFrameSrc] = useState('');
   const [hdmi, setHdmi] = useState<any>(null);
   const [hdmiScan, setHdmiScan] = useState<any[]>([]);
-  const [frameCfg, setFrameCfg] = useState<{ fps: number; maxWidth: number; jpegQuality: number; codec: string }>({ fps: 30, maxWidth: 600, jpegQuality: 0.52, codec: 'h264' });
+  const [frameCfg, setFrameCfg] = useState<{ fps: number; maxWidth: number; jpegQuality: number; codec: string; bitrate?: number }>({ fps: 30, maxWidth: 600, jpegQuality: 0.52, codec: 'h264', bitrate: 4000000 });
   const frameUrlRef = useRef('');
 
   const loadStatus = () =>
@@ -375,6 +375,19 @@ export default function DeviceDetail() {
             { value: 540, label: '540p' },
             { value: 600, label: '600p' },
             { value: 720, label: '720p' },
+          ]}
+        />
+        <Select
+          size="small"
+          value={frameCfg.bitrate || 0}
+          style={{ width: 128 }}
+          onChange={(v) => setFrameCfg((c) => ({ ...c, bitrate: v }))}
+          options={[
+            { value: 0, label: '码率 自动' },
+            { value: 2000000, label: '2 Mbps' },
+            { value: 4000000, label: '4 Mbps 高清' },
+            { value: 6000000, label: '6 Mbps 近无损' },
+            { value: 8000000, label: '8 Mbps 最高' },
           ]}
         />
         <InputNumber

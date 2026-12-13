@@ -153,6 +153,59 @@ IOS_DEVICES: dict[str, dict[str, Any]] = {}
 HDMI = None
 HDMI_DEVICE = os.environ.get("WXAI_HDMI_DEVICE", "iphone12")
 
+# H.264 解码：iPhone 只发一路 H.264；这里解出 BGR，按低帧率转 JPEG 给 agent OCR
+H264_DECODERS: dict[str, Any] = {}
+H264_JPEG_INTERVAL = float(os.environ.get("WXAI_H264_JPEG_INTERVAL", "0.15"))
+H264_JPEG_QUALITY = int(os.environ.get("WXAI_H264_JPEG_QUALITY", "82"))
+
+
+def _on_h264_frame(device: str, arr, seq: int, width: int, height: int) -> None:
+    global IOS_FRAME_CONNECTED
+    slot = _ios_slot(device)
+    now = time.time()
+    last = float(slot.get("h264JpegAt") or 0.0)
+    if now - last < H264_JPEG_INTERVAL:
+        return
+    try:
+        import cv2
+
+        ok, enc = cv2.imencode(".jpg", arr, [int(cv2.IMWRITE_JPEG_QUALITY), H264_JPEG_QUALITY])
+        if not ok:
+            return
+        jpeg = enc.tobytes()
+    except Exception as exc:  # noqa: BLE001
+        slot["h264Error"] = str(exc)[:200]
+        return
+    meta = {
+        "seq": seq,
+        "ts": int(now * 1000),
+        "width": int(width),
+        "height": int(height),
+        "src": "h264",
+        "receivedAt": now,
+    }
+    IOS_FRAME_CONNECTED = True
+    IOS_LATEST.clear()
+    IOS_LATEST.update({"device": device, "jpeg": jpeg, "meta": meta, "receivedAt": now})
+    slot["jpeg"] = jpeg
+    slot["meta"] = meta
+    slot["receivedAt"] = now
+    slot["frameConnected"] = True
+    slot["h264JpegAt"] = now
+    slot["h264Seq"] = seq
+    slot["h264Error"] = ""
+    _push_preview(slot, jpeg, "jpeg")
+
+
+def _decoder_for(device: str):
+    from .h264_decode import H264Decoder
+
+    dec = H264_DECODERS.get(device)
+    if dec is None:
+        dec = H264Decoder(lambda arr, seq, w, h: _on_h264_frame(device, arr, seq, w, h), name=device)
+        H264_DECODERS[device] = dec
+    return dec
+
 
 def _hdmi_on_frame(jpeg: bytes, meta: dict) -> None:
     global IOS_FRAME_CONNECTED
@@ -697,6 +750,10 @@ async def ios_frame_ws(ws: WebSocket):
                     }
                     slot["videoAt"] = time.time()
                     _push_preview(slot, raw_bytes, "video", key=key)
+                    try:
+                        _decoder_for(device).feed(raw_bytes[28:], key=key)
+                    except Exception as exc:  # noqa: BLE001
+                        slot["h264Error"] = str(exc)[:200]
                     continue
                 # JPEG: WXF1 + seq(u32) + ts(u64) + w(u32) + h(u32) + JPEG
                 if len(raw_bytes) > 24 and raw_bytes[:4] == b"WXF1":
@@ -710,6 +767,21 @@ async def ios_frame_ws(ws: WebSocket):
                     continue
                 if msg.get("type") == "video-config":
                     slot["videoConfig"] = packet["text"]
+                    desc = str(msg.get("description") or "")
+                    if desc:
+                        try:
+                            ok = _decoder_for(device).configure(
+                                desc, int(msg.get("width") or 0), int(msg.get("height") or 0)
+                            )
+                            if not ok:
+                                slot["h264Error"] = "解码器不可用，已请求 JPEG 兜底"
+                                await ws.send_text(json.dumps({"type": "config", "codec": "jpeg"}))
+                        except Exception as exc:  # noqa: BLE001
+                            slot["h264Error"] = str(exc)[:200]
+                            try:
+                                await ws.send_text(json.dumps({"type": "config", "codec": "jpeg"}))
+                            except Exception:  # noqa: BLE001
+                                pass
                     _push_preview(slot, packet["text"], "config")
                     continue
                 if msg.get("type") != "frame":
@@ -788,7 +860,7 @@ class FrameConfig(BaseModel):
 @app.get("/api/v1/ios/{device}/config")
 async def ios_config_get(device: str):
     slot = _ios_slot(device)
-    cfg = {"fps": 30, "maxWidth": 600, "jpegQuality": 0.52, "codec": "h264", "bitrate": 0}
+    cfg = {"fps": 30, "maxWidth": 600, "jpegQuality": 0.52, "codec": "h264", "bitrate": 4_000_000}
     cfg.update(slot.get("config") or {})
     return {"code": 0, "data": cfg}
 
@@ -893,6 +965,7 @@ def hdmi_scan():
 async def ios_status():
     meta = IOS_LATEST.get("meta") or {}
     age = time.time() - IOS_LATEST["receivedAt"] if IOS_LATEST else None
+    dec = H264_DECODERS.get(str(IOS_LATEST.get("device") or ""))
     return {
         "code": 0,
         "data": {
@@ -906,6 +979,7 @@ async def ios_status():
             "bytes": len(IOS_LATEST.get("jpeg") or b""),
             "age": round(age, 2) if age is not None else None,
             "receivedAt": IOS_LATEST.get("receivedAt"),
+            "decode": dec.status() if dec else None,
         },
     }
 
@@ -986,6 +1060,7 @@ def _slot_summary(device: str, slot: dict[str, Any]) -> dict[str, Any]:
         "height": meta.get("height"),
         "age": age,
         "lastSeen": slot.get("receivedAt") or None,
+        "decode": (H264_DECODERS.get(device).status() if H264_DECODERS.get(device) else None),
     }
 
 
