@@ -650,7 +650,11 @@ export default function Qa() {
                 <Alert
                   type="info"
                   showIcon
-                  message={`同步中 ${webSync?.progress?.done ?? 0}/${webSync?.progress?.total ?? 0} · 已更新 ${webSync?.progress?.changed ?? 0} · 失败 ${webSync?.progress?.failed ?? 0}`}
+                  message={
+                    webSync?.progress?.phase === 'discover'
+                      ? `正在遍历官方文档分类：已发现 ${webSync?.progress?.discovered ?? 0} 篇（已扫 ${webSync?.progress?.categories ?? 0} 个分类）`
+                      : `同步中 ${webSync?.progress?.done ?? 0}/${webSync?.progress?.total ?? 0} · 已更新 ${webSync?.progress?.changed ?? 0} · 失败 ${webSync?.progress?.failed ?? 0}`
+                  }
                 />
               )}
               {webSync?.error && <Alert type="error" showIcon message={webSync.error} />}

@@ -64,6 +64,8 @@ class AgentConfig:
     config_file: str = field(default_factory=lambda: _env("WXAI_CONFIG", "config.json"))
     per_minute: int = int(_env("WXAI_RATE_PER_MINUTE", "6"))
     per_group_seconds: int = int(_env("WXAI_GROUP_INTERVAL_SEC", "20"))
+    # 多群轮巡：当前群空闲多少秒后切到下一个白名单群
+    group_dwell_seconds: int = int(_env("WXAI_GROUP_DWELL", "25"))
     dry_run: bool = _env("WXAI_DRY_RUN", "1") != "0"
     # 仅 dry-run 自测：允许把自己的消息当作输入，验证 OCR→触发→Brain→护栏→模拟发送。
     # 真实发送模式（dry_run=false）下代码里强制忽略，绝不会自问自答。

@@ -28,7 +28,25 @@ _RULES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"调用次数|调用限额|限流|配额"), "API limit quota 429"),
     (re.compile(r"双因素|两步验证|二次验证|2FA", re.I), "two-factor authentication TOTP"),
     (re.compile(r"退款|退钱|退费"), "refund 退款"),
-    (re.compile(r"迁移|搬家|导入"), "migration migrate 导入"),
+    (re.compile(r"迁移|搬家"), "migration migrate 迁移"),
+    (re.compile(r"导入|上传|录入"), "import importing upload 导入"),
+    (re.compile(r"导出|下载|备份"), "export exporting download backup 导出"),
+    (re.compile(r"合并|拼接|归并"), "merge merging combine 合并"),
+    (re.compile(r"工单|ticket", re.I), "ticket tickets 工单"),
+    (re.compile(r"客户|联系人|线索|商机"), "customer contact lead deal 客户"),
+    (re.compile(r"字段|列|属性"), "field fields column 字段"),
+    (re.compile(r"模板"), "template 模板"),
+    (re.compile(r"权限|角色|岗位"), "permission role profile 权限"),
+    (re.compile(r"通知|提醒|告警"), "notification alert 通知"),
+    (re.compile(r"报表|仪表盘|统计"), "report dashboard analytics 报表"),
+    (re.compile(r"工作流|自动化|触发器"), "workflow automation trigger 自动化"),
+    (re.compile(r"蓝图|流程"), "blueprint process 流程"),
+    (re.compile(r"布局|页面布局"), "layout 布局"),
+    (re.compile(r"自定义"), "customize custom 自定义"),
+    (re.compile(r"邮件|邮箱"), "email mail 邮件"),
+    (re.compile(r"删除|回收站|恢复"), "delete recycle bin restore 删除"),
+    (re.compile(r"审批"), "approval 审批"),
+    (re.compile(r"手机|移动端|app", re.I), "mobile app iOS Android 移动端"),
     (re.compile(r"自动分配|工单分配|指派"), "assignment 分配 规则"),
     (re.compile(r"发票|开票|税率"), "invoice 发票 税"),
     (re.compile(r"附件"), "attachment 附件 MB"),
@@ -58,8 +76,8 @@ class LLMExpander:
 
     PROMPT = (
         "你是知识库检索词改写器。把用户问题改写成适合检索的关键词："
-        "补充同义词、英文产品名/版本名、可能的文档用词；不要回答问题，不要解释。"
-        "只输出一行关键词，用空格分隔，最多 40 个字。"
+        "补充同义词、英文产品名/版本名、英文功能术语（如 import、merge、assignment、workflow）；"
+        "不要回答问题，不要解释。只输出一行关键词，用空格分隔，最多 60 个字。"
     )
 
     def __init__(self, generator, rules: RuleExpander | None = None, max_tokens: int = 1200):

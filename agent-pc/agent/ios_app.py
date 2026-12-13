@@ -139,6 +139,7 @@ class IosSession:
         return True
 
     def _tap_px(self, px: int, py: int) -> bool:
+        px, py = self._scaled_px(px, py)
         got = self._calib_obj().counts_for(int(px), int(py))
         if not got:
             return False
@@ -146,11 +147,21 @@ class IosSession:
         return True
 
     def _press_px(self, px: int, py: int, hold_ms: int = 850) -> bool:
+        px, py = self._scaled_px(px, py)
         got = self._calib_obj().counts_for(int(px), int(py))
         if not got:
             return False
         self._press_counts(got[0], got[1], hold_ms=hold_ms)
         return True
+
+    def _scaled_px(self, px: int, py: int) -> tuple[int, int]:
+        """分辨率切换后（600p/480p），把当前帧像素换算到校准时使用的像素坐标。"""
+        c = self._calib_obj()
+        f = self._frame
+        if c.width and c.height and f is not None and f.width and f.height:
+            if abs(f.width - c.width) > 2 or abs(f.height - c.height) > 2:
+                return int(round(px * c.width / f.width)), int(round(py * c.height / f.height))
+        return int(px), int(py)
 
     # ------------------------------------------------------------- 键盘扩展
     def _kb(self, body: dict) -> dict:

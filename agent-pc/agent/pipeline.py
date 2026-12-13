@@ -88,6 +88,15 @@ class Pipeline:
         self._groups_mtime = self._groups_file_mtime()
         self._cfg_mtime = self._config_file_mtime()
         self._self_seeded = False
+        # 多群自动轮巡：在一个群空转超过 dwell 秒就切到下一个白名单群
+        self._nav_idx = 0
+        self._last_nav = 0.0
+        self._current_group_id = ""
+        self._current_since = time.time()
+        try:
+            self.dwell_seconds = float(getattr(self.cfg, "group_dwell_seconds", 25) or 25)
+        except (TypeError, ValueError):
+            self.dwell_seconds = 25.0
 
     def _config_file_mtime(self) -> float:
         try:
@@ -316,6 +325,28 @@ class Pipeline:
         return {"ok": True, "decision": "answer", "quick": True, "answer": answer, "sent": sent, "traceId": trace_id}
 
     # ------------------------------------------------------------------ 循环
+    def _rotate_group(self) -> bool:
+        """切换到下一个白名单群（多群自动巡检）。"""
+        targets = self.registry.enabled
+        if len(targets) <= 1:
+            self._current_since = time.time()
+            return False
+        nav = getattr(self.session, "navigate_to_group", None)
+        if nav is None:
+            return False
+        self._nav_idx = (self._nav_idx + 1) % len(targets)
+        target = targets[self._nav_idx]
+        try:
+            ok = bool(nav(target.name))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("轮巡切换到「%s」失败：%s", target.name, exc)
+            ok = False
+        self._current_since = time.time()
+        if ok:
+            self._current_group_id = target.id
+            log.info("多群轮巡：已切换到「%s」", target.name)
+        return ok
+
     def run_once(self) -> bool:
         """返回 True 表示本轮处理了一条消息。
 
@@ -354,20 +385,24 @@ class Pipeline:
         title = self.session.title_text(frame)
         spec = self.registry.resolve_group(title)
         if spec is None:
-            # 不在白名单群：如果校准过指针，偶尔尝试自动回到/进入目标群
+            # 不在白名单群：如果校准过指针，轮巡尝试进入下一个目标群
             targets = self.registry.enabled
             nav = getattr(self.session, "navigate_to_group", None)
             if targets and nav is not None and time.time() - getattr(self, "_last_nav", 0.0) > 20:
                 self._last_nav = time.time()
-                if nav(targets[0].name):
-                    frame = self.session.fresh_frame()
-                    title = self.session.title_text(frame)
-                    spec = self.registry.resolve_group(title)
+                self._rotate_group()
+                frame = self.session.fresh_frame()
+                title = self.session.title_text(frame)
+                spec = self.registry.resolve_group(title)
         if spec is None:
             self.stats.skipped += 1
             if self.stats.polls % 60 == 1:
                 log.info("当前群「%s」不在白名单，跳过", title or "?")
             return False
+
+        if self._current_group_id != spec.id:
+            self._current_group_id = spec.id
+            self._current_since = time.time()
 
         lines = self.session.read_lines(frame)
         target: ChatLine | None = None
@@ -414,6 +449,9 @@ class Pipeline:
             target = line
             break
         if target is None:
+            # 当前群长时间没有新消息：多群模式切换到下一个群继续巡检
+            if self.dwell_seconds > 0 and time.time() - self._current_since >= self.dwell_seconds:
+                self._rotate_group()
             return False
 
         if spec.require_at and not any(
@@ -437,6 +475,7 @@ class Pipeline:
         if not (isinstance(res, dict) and res.get("ratePending")):
             self.seen[target.signature] = now
             self._prune_seen()
+        self._current_since = time.time()
         return True
 
     def _prune_seen(self) -> None:

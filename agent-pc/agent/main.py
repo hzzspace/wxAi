@@ -55,7 +55,7 @@ def build_real(cfg: AgentConfig):
         from .serial_link import SerialLink
 
         link = SerialLink(cfg)
-    if not cfg.dry_run and not link.connect():
+    if not link.connect() and not cfg.dry_run:
         # 文本回复走 iPhone 键盘扩展，不再依赖 ESP32 回车；ESP32 仅用于点按类操作。
         log.warning("ESP32 不可达：文本回复仍可经键盘扩展发送；点按类操作需 ESP32 在线")
 
@@ -193,15 +193,14 @@ def cmd_mock(cfg: AgentConfig, brain_url: str, questions: list[str]) -> int:
 
 def cmd_run(cfg: AgentConfig, once: bool) -> int:
     pipeline, link = build_real(cfg)
-    if not cfg.dry_run:
-        try:
-            import os
-            from .control_server import start as start_control
+    try:
+        import os
+        from .control_server import start as start_control
 
-            calib = Path("profiles") / f"calib_{getattr(cfg, 'ios_device_name', 'iphone12')}.json"
-            start_control(link, calib, int(os.environ.get("WXAI_CONTROL_PORT", "8011")))
-        except Exception as exc:  # noqa: BLE001
-            log.warning("本地控制口未启动（不影响回复）：%s", exc)
+        calib = Path("profiles") / f"calib_{getattr(cfg, 'ios_device_name', 'iphone12')}.json"
+        start_control(link, calib, int(os.environ.get("WXAI_CONTROL_PORT", "8011")))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("本地控制口未启动（不影响回复）：%s", exc)
     if pipeline.events:
         esp32 = bool(getattr(link, "physical", False))
         ble = None

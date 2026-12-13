@@ -55,7 +55,7 @@ if ($Stop) {
         }
         Remove-Item $pidFile -Force -ErrorAction SilentlyContinue
     } else {
-        Write-Host "没有找到 runtime\pids.json；可用 Get-NetTCPConnection -LocalPort 8000,8100,5173,8765 查残留进程" -ForegroundColor DarkGray
+        Write-Host "没有找到 runtime\pids.json；可用 Get-NetTCPConnection -LocalPort 8000,8100,5173 查残留进程" -ForegroundColor DarkGray
     }
     exit 0
 }
@@ -75,11 +75,6 @@ $services = @(
         name = "console"; port = 5173; workdir = (Join-Path $root "console")
         file = "cmd.exe"; args = @("/c", "npm.cmd run dev -- --port 5173")
         url = "http://localhost:5173"
-    },
-    @{
-        name = "calib"; port = 8765; workdir = (Join-Path $root "agent-pc")
-        file = $py; args = @("-m", "agent.calib_server", "--config", "config.json")
-        url = "http://127.0.0.1:8765/health"
     }
 )
 
@@ -124,7 +119,9 @@ foreach ($s in $services) {
 if ($WithAgent) {
     if ($Device) { $env:WXAI_DEVICE = $Device }
     $cfg = Join-Path $root "agent-pc\config.json"
-    $args = @("-m", "agent.main", "--config", "config.json", "run")
+    $args = @("-m", "agent.main", "--config", "config.json")
+    if (-not $Live) { $args += "--dry-run" }
+    $args += "run"
     if ($Live) { $args += "--live" }
     $out = Join-Path $runtime "agent.out.log"
     $err = Join-Path $runtime "agent.err.log"
@@ -153,7 +150,7 @@ if ($started.Count -eq 0) {
 
 Write-Host ""
 Write-Host "控制台   http://localhost:5173" -ForegroundColor Green
-Write-Host "校准     http://localhost:5173/calibration" -ForegroundColor Green
+Write-Host "校准     http://localhost:5173/devices/iphone12" -ForegroundColor Green
 Write-Host "日志     runtime\*.out.log / *.err.log" -ForegroundColor DarkGray
 Write-Host "停止     .\scripts\start-all.ps1 -Stop" -ForegroundColor DarkGray
 if (-not $WithAgent) {
