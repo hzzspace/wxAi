@@ -11,8 +11,15 @@ enum LanDiscovery {
     static func find(apiPort: Int = 8000, timeout: TimeInterval = 0.45,
                      completion: @escaping (String?, Int?) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
-            guard let local = wifiAddress(),
-                  let prefix = subnetPrefix(local) else {
+            var hosts: [String] = []
+            if let local = wifiAddress(), let prefix = subnetPrefix(local) {
+                hosts += (1...254).map { "\(prefix).\($0)" }
+            }
+            // iPhone USB 个人热点：手机 172.20.10.1，PC 通常 172.20.10.2
+            hosts += (2...14).map { "172.20.10.\($0)" }
+            var seen = Set<String>()
+            hosts = hosts.filter { seen.insert($0).inserted }
+            guard !hosts.isEmpty else {
                 completion(nil, nil)
                 return
             }
@@ -24,13 +31,12 @@ enum LanDiscovery {
             let session = URLSession(configuration: config)
 
             let queue = OperationQueue()
-            queue.maxConcurrentOperationCount = 40
+            queue.maxConcurrentOperationCount = 48
             queue.qualityOfService = .userInitiated
             let lock = NSLock()
             var hit: (String, Int)?
 
-            for i in 1...254 {
-                let host = "\(prefix).\(i)"
+            for host in hosts {
                 queue.addOperation {
                     lock.lock()
                     let done = hit != nil

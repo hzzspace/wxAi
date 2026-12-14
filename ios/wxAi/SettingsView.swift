@@ -73,6 +73,17 @@ struct SettingsView: View {
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            Divider().opacity(0.35)
+            Text("USB 直连：Lightning 线连 PC + 打开“个人热点”，PC 地址通常是 172.20.10.2；画面走 USB，不走 WiFi。")
+                .font(.system(size: 11))
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            ActionButton(title: "USB 直连（172.20.10.2）", icon: "link", tint: Brand.purple, filled: false) {
+                host = "172.20.10.2"
+                port = 8000
+                message = "已切到 USB 直连：172.20.10.2:8000，正在验证…"
+                model.ping()
+            }
         }
     }
 
