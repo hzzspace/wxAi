@@ -399,14 +399,13 @@ export default function DeviceDetail() {
         <Select
           size="small"
           value={frameCfg.bitrate || 0}
-          style={{ width: 128 }}
+          style={{ width: 138 }}
           onChange={(v) => setFrameCfg((c) => ({ ...c, bitrate: v }))}
           options={[
             { value: 0, label: '码率 自动' },
+            { value: 1500000, label: '1.5 Mbps' },
             { value: 2000000, label: '2 Mbps' },
-            { value: 4000000, label: '4 Mbps 高清' },
-            { value: 6000000, label: '6 Mbps 近无损' },
-            { value: 8000000, label: '8 Mbps 最高' },
+            { value: 2500000, label: '2.5 Mbps 上限' },
           ]}
         />
         <InputNumber

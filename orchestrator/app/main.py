@@ -179,7 +179,7 @@ def _on_h264_frame(device: str, arr, seq: int, width: int, height: int) -> None:
         return
     meta = {
         "seq": seq,
-        "ts": int(now * 1000),
+        "ts": int(slot.get("videoSendTs") or int(now * 1000)),
         "width": int(width),
         "height": int(height),
         "src": "h264",
@@ -304,7 +304,7 @@ ADAPT_LEVELS = [
     (0.90, 0.96, 0.93),
     (0.80, 0.92, 0.88),
 ]
-ADAPT_HIGH_MS = 700.0
+ADAPT_HIGH_MS = 600.0
 ADAPT_LOW_MS = 250.0
 ADAPT_MIN_FPS = 14
 ADAPT_MIN_WIDTH = 440
@@ -329,12 +329,20 @@ def _effective_config(slot: dict[str, Any]) -> dict[str, Any]:
         codec = "h264" if caps.get("h264") and not slot.get("h264Unsupported") else "jpeg"
     elif codec == "h264" and slot.get("h264Unsupported"):
         codec = "jpeg"
+    fps = max(ADAPT_MIN_FPS, min(60, round(int(target.get("fps") or 20) * f)))
+    max_width = max(ADAPT_MIN_WIDTH, min(720, round(int(target.get("maxWidth") or 480) * w / 10) * 10))
+    # H.264 码率按实际分辨率/帧率自动算；用户选的高码率也要压到链路能承受的上限。
+    est_height = max_width * 2.16
+    auto_bitrate = int(max_width * est_height * fps * 0.12)
+    target_bitrate = int(target.get("bitrate") or 0)
+    bitrate = target_bitrate if target_bitrate > 0 else auto_bitrate
+    bitrate = max(1_000_000, min(bitrate, 2_500_000 if codec == "h264" else 4_000_000))
     return {
-        "fps": max(ADAPT_MIN_FPS, min(60, round(int(target.get("fps") or 20) * f))),
-        "maxWidth": max(ADAPT_MIN_WIDTH, min(720, round(int(target.get("maxWidth") or 480) * w / 10) * 10)),
+        "fps": fps,
+        "maxWidth": max_width,
         "jpegQuality": max(ADAPT_MIN_QUALITY, min(0.9, round(float(target.get("jpegQuality") or 0.45) * q, 2))),
         "codec": codec,
-        "bitrate": int(target.get("bitrate") or 0),
+        "bitrate": bitrate,
     }
 
 
@@ -356,6 +364,22 @@ async def _adaptive_tick(device: str, slot: dict[str, Any], now: float) -> None:
         return
     if not slot.get("receivedAt") or now - float(slot["receivedAt"]) > 5.0:
         return  # 没画面时不要凭旧数据继续降档
+
+    caps = slot.get("caps") or {}
+    video_at = float(slot.get("videoAt") or 0)
+    decoded_at = float(slot.get("receivedAt") or 0)
+    if caps.get("h264") and now - video_at < 2.0 and now - decoded_at > 2.5:
+        # 手机在出帧但 PC 解码没有新画面：请求关键帧，避免控制台/OCR 卡在旧帧
+        if now - float(slot.get("keyframeReqAt") or 0) > 3.0:
+            ws = slot.get("ws")
+            if ws is not None:
+                try:
+                    await ws.send_text('{"type":"keyframe"}')
+                    slot["keyframeReqAt"] = now
+                    make_log("WARN", "画面", f"[{device}] 解码画面卡住，已请求关键帧", device=device)
+                except Exception:  # noqa: BLE001
+                    pass
+
     meta = slot.get("meta") or {}
     ts = meta.get("ts")
     seq = meta.get("seq")
@@ -403,7 +427,7 @@ async def _adaptive_tick(device: str, slot: dict[str, Any], now: float) -> None:
     slot["adaptHigh"], slot["adaptLow"] = high, low
 
     changed = ""
-    if high >= 3 and level < len(ADAPT_LEVELS) - 1:
+    if high >= 2 and level < len(ADAPT_LEVELS) - 1:
         level += 1
         slot["adaptHigh"] = slot["adaptLow"] = 0
         changed = f"延迟 {round(qdelay)}ms 偏高，自动降码率 L{level}"
@@ -932,6 +956,21 @@ async def ios_frame_ws(ws: WebSocket):
         return
     device = ws.query_params.get("device", "iphone")
     slot = _ios_slot(device)
+    existing = slot.get("ws")
+    if existing is not None and existing is not ws:
+        age = time.time() - float(slot.get("receivedAt") or 0)
+        if age < 2.5:
+            # 同一台手机重复开了广播：保留正在出帧的那条，拒绝新的，避免两条连接互相抢回执
+            try:
+                await ws.close(code=4002, reason="duplicate frame connection")
+            except Exception:  # noqa: BLE001
+                pass
+            make_log("WARN", "画面", f"[{device}] 拒绝重复推流连接（已有连接 {age:.1f}s 前仍在出帧）", device=device)
+            return
+        try:
+            await existing.close(code=4003, reason="replaced by new connection")
+        except Exception:  # noqa: BLE001
+            pass
     slot["frameConnected"] = True
     slot["ws"] = ws
     slot["source"] = "ios"
@@ -968,6 +1007,7 @@ async def ios_frame_ws(ws: WebSocket):
                     caps["h264"] = True
                     slot["caps"] = caps
                     slot["h264Unsupported"] = False
+                    slot["videoSendTs"] = vts
                     slot["video"] = raw_bytes
                     slot["videoMeta"] = {
                         "seq": vseq, "ts": vts, "width": vw, "height": vh, "key": key, "codec": "h264"
@@ -1310,6 +1350,9 @@ def _slot_summary(device: str, slot: dict[str, Any]) -> dict[str, Any]:
         "h264Unsupported": bool(slot.get("h264Unsupported")),
         "extVersion": (slot.get("caps") or {}).get("version") or "",
         "capsH264": bool((slot.get("caps") or {}).get("h264")),
+        "videoAgeMs": round((now - float(slot.get("videoAt") or 0)) * 1000) if slot.get("videoAt") else None,
+        "videoSeq": (slot.get("videoMeta") or {}).get("seq"),
+        "videoKB": round(len(slot.get("video") or b"") / 1024, 1),
     }
 
 

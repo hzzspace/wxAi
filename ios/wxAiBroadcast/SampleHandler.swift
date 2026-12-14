@@ -30,21 +30,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var pool: CVPixelBufferPool?
     private var poolW = 0
     private var poolH = 0
-    // 帧回执流控：PC 收到一帧才发下一帧，杜绝 TCP 缓冲区里排队几秒
-    private let ackLock = NSLock()
-    private var _awaitingAckAt: CFTimeInterval = 0
-    private var awaitingAckAt: CFTimeInterval {
-        get {
-            ackLock.lock()
-            defer { ackLock.unlock() }
-            return _awaitingAckAt
-        }
-        set {
-            ackLock.lock()
-            _awaitingAckAt = newValue
-            ackLock.unlock()
-        }
-    }
+    // 回执只做统计，不再阻塞发帧；否则回执异常时会把画面卡成 0.x fps
+    private var ackCount = 0
     private var framesTotal = 0
     private var framesSinceFps = 0
     private var fpsWindowAt: CFTimeInterval = 0
@@ -62,8 +49,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
         SharedConfig.setStatus("jpegKB", 0)
         SharedConfig.setStatus("codec", cfgCodec)
         SharedConfig.setStatus("lastError", "")
+        SharedConfig.setStatus("acks", 0)
         resetEncoder()
-        awaitingAckAt = 0
+        ackCount = 0
         framesTotal = 0
         framesSinceFps = 0
         fpsWindowAt = CACurrentMediaTime()
@@ -75,9 +63,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
             return
         }
         let client = WSClient(url: url)
-        client.onState = { [weak self] ok in
+        client.onState = { ok in
             SharedConfig.setStatus("ws", ok)
-            if !ok { self?.awaitingAckAt = 0 }
         }
         client.onError = { message in
             SharedConfig.setStatus("lastError", message)
@@ -100,9 +87,15 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private func applyConfig(_ text: String) {
         guard let data = text.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
-        // 帧回执：只负责把「等回执」状态清掉
+        // 帧回执：只计数，不再用它限制发送
         if (obj["type"] as? String) == "frame-ack" {
-            awaitingAckAt = 0
+            ackCount += 1
+            SharedConfig.setStatus("acks", ackCount)
+            return
+        }
+        // PC 要求立刻关键帧（解码器卡住/刚重连）
+        if (obj["type"] as? String) == "keyframe" {
+            encoderResetPending = true
             return
         }
         guard (obj["type"] as? String) == "config" else { return }
@@ -134,13 +127,6 @@ final class SampleHandler: RPBroadcastSampleHandler {
         if encoderResetPending {
             encoderResetPending = false
             resetEncoder()
-        }
-        // 等 PC 回执：最多 1 帧在途，延迟被 RTT 封顶；1.5s 无回执视为链路抖动，允许重发
-        if awaitingAckAt > 0 {
-            if now - awaitingAckAt < 1.5 { return }
-            awaitingAckAt = 0
-            let timeouts = (SharedConfig.statusDouble("ackTimeouts") ?? 0) + 1
-            SharedConfig.setStatus("ackTimeouts", Int(timeouts))
         }
         // 固定帧率，不做空闲降频：流畅优先；参数可由控制台热下发。
         let maxFps = Double(min(cfgFps, 60))
@@ -241,7 +227,6 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     private func noteFrameSent(w: Int, h: Int, bytes: Int, codec: String, encodeMs: Int) {
         let now = CACurrentMediaTime()
-        awaitingAckAt = now
         framesTotal += 1
         framesSinceFps += 1
 
@@ -357,7 +342,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
             withUnsafeBytes(of: &x) { packet.append(contentsOf: $0) }
         }
         put32(UInt32(seq))
-        put64(UInt64(ts))
+        put64(UInt64(Date().timeIntervalSince1970 * 1000))
         put32(UInt32(w))
         put32(UInt32(h))
         put32(isKey ? 1 : 0)
@@ -375,7 +360,6 @@ final class SampleHandler: RPBroadcastSampleHandler {
     override func broadcastFinished() {
         resetEncoder()
         ws?.disconnect()
-        awaitingAckAt = 0
         SharedConfig.setStatus("active", false)
         SharedConfig.setStatus("ws", false)
         SharedConfig.setStatus("fps", 0)
