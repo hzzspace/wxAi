@@ -15,8 +15,11 @@ export default function FrameView({ device, onLatency }: { device: string; onLat
     let latencyBase = Number.POSITIVE_INFINITY;
 
     const reportLatency = (captureMs: number) => {
-      if (!captureMs || !onLatency) return;
+      if (!onLatency) return;
+      // 必须是 epoch 毫秒；旧版/CMTime/0 一律忽略，避免算出 1.79e12ms 这种假延迟
+      if (!captureMs || captureMs < 1_000_000_000_000) return;
       const raw = Date.now() - captureMs;
+      if (raw < -5000 || raw > 300_000) return;
       if (raw < latencyBase) latencyBase = raw;
       const queue = Math.max(0, raw - latencyBase);
       onLatency(Math.round(queue));

@@ -91,7 +91,11 @@ export default function DeviceDetail() {
   const frameUrlRef = useRef('');
 
   const loadStatus = () =>
-    fetch(`${API}/ios/${id}/status`).then((r) => r.json()).then((j) => setStatus(j.data)).catch(() => undefined);
+    fetch(`${API}/ios/${id}/status`).then((r) => r.json()).then((j) => {
+      setStatus(j.data);
+      // 断流/无帧时不要把上一帧的延迟一直挂在界面上
+      if (!j.data || j.data.age == null || j.data.age > 2.5 || j.data.seq == null) setLatency(null);
+    }).catch(() => undefined);
   const loadHdmi = () =>
     fetch(`${API}/hdmi/status`).then((r) => r.json()).then((j) => setHdmi(j.data)).catch(() => undefined);
   const scanHdmi = async () => {
@@ -323,7 +327,7 @@ export default function DeviceDetail() {
       <div className="text-sub" style={{ fontSize: 12 }}>
         画面 {status?.width && status?.height ? `${status.width}×${status.height}` : '—'} · seq {status?.seq ?? '-'} ·{' '}
         {status?.age != null ? `${Number(status.age).toFixed(1)}s 前` : '无帧'}
-        {latency != null && (
+        {latency != null && latency >= 0 && latency < 5000 && (
           <>
             {' '}· 排队延迟{' '}
             <b style={{ color: latency < 100 ? '#00b42a' : latency < 300 ? '#ff7d00' : '#f53f3f' }}>{latency}ms</b>
@@ -448,7 +452,9 @@ export default function DeviceDetail() {
         实际生效：{status?.applied?.maxWidth ?? '—'}p / {status?.applied?.fps ?? '—'}fps / q
         {status?.applied?.jpegQuality ?? '—'} / {status?.applied?.codec ?? '—'}
         {status?.adaptive?.level != null && <> · 自动档位 L{status.adaptive.level}</>}
-        {status?.adaptive?.queueDelayMs != null && <> · 排队 {status.adaptive.queueDelayMs}ms</>}
+        {status?.adaptive?.queueDelayMs != null && status.adaptive.queueDelayMs < 5000 && (
+          <> · 排队 {status.adaptive.queueDelayMs}ms</>
+        )}
       </div>
     </Card>
   );

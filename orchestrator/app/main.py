@@ -177,9 +177,13 @@ def _on_h264_frame(device: str, arr, seq: int, width: int, height: int) -> None:
     except Exception as exc:  # noqa: BLE001
         slot["h264Error"] = str(exc)[:200]
         return
+    now_ms = int(now * 1000)
+    raw_ts = int(slot.get("videoSendTs") or 0)
+    # 0.5.1 发的是 CMTime（不是 epoch）；不合法的旧时间戳一律用服务端时间
+    ts = raw_ts if raw_ts > 1_000_000_000_000 else now_ms
     meta = {
         "seq": seq,
-        "ts": int(slot.get("videoSendTs") or int(now * 1000)),
+        "ts": ts,
         "width": int(width),
         "height": int(height),
         "src": "h264",
@@ -229,10 +233,12 @@ def _hdmi_on_frame(jpeg: bytes, meta: dict) -> None:
 def _pack_preview(jpeg: bytes, capture_ms: int | None) -> bytes:
     """WXP2 + 服务器时间(u64) + 手机拍摄时间(u64) + JPEG。
 
-    captureMs 让控制台能自己判断画面新旧（排队的旧帧一眼可见），
-    而不是只看到「服务器刚发给我」的假新鲜时间。
+    captureMs 必须是 epoch 毫秒；旧版/CMTime 等异常值一律写 0，控制台会忽略，
+    避免出现 1.79e12 ms 这种假延迟。
     """
     cap = int(capture_ms or 0)
+    if cap < 1_000_000_000_000:
+        cap = 0
     return b"WXP2" + struct.pack("<QQ", int(time.time() * 1000), cap) + jpeg
 
 
