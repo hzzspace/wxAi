@@ -247,6 +247,7 @@ def _ios_slot(device: str) -> dict[str, Any]:
             "frameConnected": False,
             "keyboards": set(),
             "subs": set(),
+            "conns": set(),
             "ws": None,
             "config": {},
             "effective": {},
@@ -467,7 +468,9 @@ async def _adaptive_loop() -> None:
 
 
 async def _ack_frame(ws: WebSocket, seq: int) -> None:
-    """帧回执：新版 iPhone 扩展用它做严格流控（最多 1 帧在途）；旧版会忽略。"""
+    """帧回执：默认关闭。0.5.1 曾依赖它做流控，回执异常时反而把画面卡死。"""
+    if os.environ.get("WXAI_FRAME_ACK", "1") != "1":
+        return
     try:
         await ws.send_text(json.dumps({"type": "frame-ack", "seq": int(seq)}))
     except Exception:  # noqa: BLE001
@@ -641,6 +644,18 @@ app.add_middleware(
 # ----------------------------------------------------------------------------
 # 基础
 # ----------------------------------------------------------------------------
+
+@app.get("/api/v1/debug/stacks")
+def debug_stacks():
+    """临时诊断：打印所有线程当前栈，定位事件循环卡住的位置。"""
+    import sys
+    import traceback
+
+    out = {}
+    for tid, frame in sys._current_frames().items():
+        out[str(tid)] = traceback.format_stack(frame)[-6:]
+    return {"code": 0, "data": out}
+
 
 @app.get("/api/v1/health")
 async def health():
@@ -956,21 +971,7 @@ async def ios_frame_ws(ws: WebSocket):
         return
     device = ws.query_params.get("device", "iphone")
     slot = _ios_slot(device)
-    existing = slot.get("ws")
-    if existing is not None and existing is not ws:
-        age = time.time() - float(slot.get("receivedAt") or 0)
-        if age < 2.5:
-            # 同一台手机重复开了广播：保留正在出帧的那条，拒绝新的，避免两条连接互相抢回执
-            try:
-                await ws.close(code=4002, reason="duplicate frame connection")
-            except Exception:  # noqa: BLE001
-                pass
-            make_log("WARN", "画面", f"[{device}] 拒绝重复推流连接（已有连接 {age:.1f}s 前仍在出帧）", device=device)
-            return
-        try:
-            await existing.close(code=4003, reason="replaced by new connection")
-        except Exception:  # noqa: BLE001
-            pass
+    slot.setdefault("conns", set()).add(ws)
     slot["frameConnected"] = True
     slot["ws"] = ws
     slot["source"] = "ios"
@@ -1032,6 +1033,19 @@ async def ios_frame_ws(ws: WebSocket):
                 except json.JSONDecodeError:
                     continue
                 if msg.get("type") == "hello":
+                    # 新版扩展优先：同一台手机若还有旧的推流连接，直接关掉
+                    for other in [w for w in list(slot.get("conns") or ()) if w is not ws]:
+                        try:
+                            await other.close(code=4002, reason="replaced by new app version")
+                        except Exception:  # noqa: BLE001
+                            pass
+                        slot.setdefault("conns", set()).discard(other)
+                    slot["ws"] = ws
+                    make_log(
+                        "INFO", "画面",
+                        f"[{device}] 新扩展已接管推流：v{msg.get('version') or '?'}",
+                        device=device,
+                    )
                     slot["caps"] = {
                         "h264": bool(msg.get("h264", True)),
                         "version": str(msg.get("version") or ""),
@@ -1091,8 +1105,10 @@ async def ios_frame_ws(ws: WebSocket):
     except WebSocketDisconnect:
         pass
     finally:
-        slot["frameConnected"] = False
-        slot["ws"] = None
+        slot.setdefault("conns", set()).discard(ws)
+        if slot.get("ws") is ws:
+            slot["ws"] = next(iter(slot.get("conns") or ()), None)
+        slot["frameConnected"] = bool(slot.get("conns"))
         IOS_FRAME_CONNECTED = any(s.get("frameConnected") for s in IOS_DEVICES.values())
 
 
@@ -1893,6 +1909,26 @@ async def ios_autocalib(device: str):
         return result
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(503, f"agent 控制口不可用：{exc}") from exc
+
+
+@app.post("/api/v1/ios/{device}/ackpulse")
+async def ios_ack_pulse(device: str):
+    """兼容 0.5.1 的临时回执脉冲：它把「收到回执」当作继续发帧的条件。"""
+    slot = IOS_DEVICES.get(device)
+    ws = (slot or {}).get("ws")
+    if ws is None:
+        return {"code": 1, "error": "no frame connection"}
+
+    async def pulse() -> None:
+        try:
+            for _ in range(60):
+                await ws.send_text('{"type":"frame-ack","seq":0}')
+                await asyncio.sleep(0.04)
+        except Exception:  # noqa: BLE001
+            pass
+
+    asyncio.create_task(pulse())
+    return {"code": 0, "data": {"pulsing": True}}
 
 
 @app.post("/api/v1/ios/{device}/cursor")

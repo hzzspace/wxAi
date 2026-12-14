@@ -63,8 +63,12 @@ final class SampleHandler: RPBroadcastSampleHandler {
             return
         }
         let client = WSClient(url: url)
-        client.onState = { ok in
+        client.onState = { [weak self] ok in
             SharedConfig.setStatus("ws", ok)
+            if ok {
+                // 重连后必须重新 hello，否则服务端不知道这是新版扩展，会一直按 JPEG 下发
+                self?.helloSent = false
+            }
         }
         client.onError = { message in
             SharedConfig.setStatus("lastError", message)
