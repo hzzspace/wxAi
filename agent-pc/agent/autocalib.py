@@ -122,8 +122,23 @@ def auto_calibrate(
             points.append((dx, dy, got))
 
     # 去重/校验：至少 3 个点，且横向/纵向跨度够大
+    by_vec = {(dx, dy): p for dx, dy, p in points}
+    left = by_vec.get((-320, 0))
+    bottom = by_vec.get((-320, 520))
+    snapped: list[tuple[int, int, dict]] = []
+    for dx, dy, p in points:
+        if left is not None and abs(p["x"] - left["x"]) <= 15:
+            dx = -320
+        elif abs(p["x"] - p0["x"]) <= 15:
+            dx = 0
+        if bottom is not None and abs(p["y"] - bottom["y"]) <= 15:
+            dy = 520
+        elif abs(p["y"] - p0["y"]) <= 15:
+            dy = 0
+        snapped.append((dx, dy, p))
+
     unique: list[tuple[int, int, dict]] = []
-    for cdx, cdy, p in points:
+    for cdx, cdy, p in snapped:
         if any(abs(p["x"] - q["x"]) < 6 and abs(p["y"] - q["y"]) < 6 for _, _, q in unique):
             continue
         unique.append((cdx, cdy, p))

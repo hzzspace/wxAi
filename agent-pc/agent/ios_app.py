@@ -206,6 +206,21 @@ class IosSession:
             time.sleep(0.08)
         return None
 
+    def _pixel_scale(self) -> tuple[float, float]:
+        """从锚点估算 counts/像素，用于闭环修正（不依赖 counts_for 的局部斜率）。"""
+        anchors = self._calib_obj().anchors
+        if not anchors:
+            return (1.0, 1.0)
+        xs = sorted((a.px, a.dx) for a in anchors)
+        ys = sorted((a.py, a.dy) for a in anchors)
+        sx = (xs[-1][1] - xs[0][1]) / max(1.0, float(xs[-1][0] - xs[0][0]))
+        sy = (ys[-1][1] - ys[0][1]) / max(1.0, float(ys[-1][0] - ys[0][0]))
+        if abs(sx) < 0.05 or abs(sx) > 5:
+            sx = 1.0
+        if abs(sy) < 0.05 or abs(sy) > 5:
+            sy = 1.0
+        return sx, sy
+
     def _tap_px_verified(self, px: int, py: int, tol: int = 7) -> bool:
         """闭环点按：home → 按映射走 → 识别红点 → 修正 1~2 次 → 点击。"""
         px, py = self._scaled_px(px, py)
@@ -213,6 +228,7 @@ class IosSession:
         got = c.counts_for(px, py)
         if not got:
             return False
+        sx, sy = self._pixel_scale()
         self.link.home()
         self._move_counts(got[0], got[1])
         time.sleep(0.14)
@@ -223,11 +239,10 @@ class IosSession:
             ex, ey = px - cur[0], py - cur[1]
             if abs(ex) <= tol and abs(ey) <= tol:
                 break
-            tgt = c.counts_for(px, py)
-            now = c.counts_for(cur[0], cur[1])
-            if not tgt or not now:
+            cdx, cdy = int(round(ex * sx)), int(round(ey * sy))
+            if abs(cdx) < 2 and abs(cdy) < 2:
                 break
-            self._move_counts(tgt[0] - now[0], tgt[1] - now[1], step=48)
+            self._move_counts(cdx, cdy, step=48)
             time.sleep(0.14)
             cur = self._cursor_at(px, py) or cur
         if cur is not None:
@@ -248,11 +263,9 @@ class IosSession:
         if cur is not None:
             ex, ey = px - cur[0], py - cur[1]
             if abs(ex) > 7 or abs(ey) > 7:
-                tgt = c.counts_for(px, py)
-                now = c.counts_for(cur[0], cur[1])
-                if tgt and now:
-                    self._move_counts(tgt[0] - now[0], tgt[1] - now[1], step=48)
-                    time.sleep(0.12)
+                sx, sy = self._pixel_scale()
+                self._move_counts(int(round(ex * sx)), int(round(ey * sy)), step=48)
+                time.sleep(0.12)
         self.link.press(hold_ms=hold_ms)
         return True
 

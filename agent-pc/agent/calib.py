@@ -102,7 +102,12 @@ class Calib:
         """一维分段线性插值；两端做斜率延拓（避免屏幕边缘点不到）。"""
         if not points:
             return None
-        pts = sorted(points)
+        # 同一像素可能被多个锚点重复记录（例如 4 点校准的左右边缘），
+        # 先去重，否则端点斜率会退化成常数，屏幕最底部/最右侧永远点不到。
+        dedup: dict[float, float] = {}
+        for px, dx in points:
+            dedup.setdefault(float(px), float(dx))
+        pts = sorted(dedup.items())
         if len(pts) == 1:
             return pts[0][1]
         if value <= pts[0][0]:
