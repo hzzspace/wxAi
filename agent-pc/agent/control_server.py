@@ -28,10 +28,12 @@ log = logging.getLogger("wxai.control")
 
 
 class _State:
-    def __init__(self, link: Any, calib_path: Path):
+    def __init__(self, link: Any, calib_path: Path, base: str = "http://127.0.0.1:8000", device: str = "iphone12"):
         self.link = link
         self.calib_path = calib_path
         self.calib = Calib.load(calib_path)
+        self.base = base.rstrip("/")
+        self.device = device or "iphone12"
         self.acc_x = 0
         self.acc_y = 0
         self.lock = threading.Lock()
@@ -90,9 +92,29 @@ def _handler(state: _State):
                 from . import activity
 
                 path = self.path.split("?")[0]
-                if path in ("/home", "/nudge", "/click", "/press", "/tap", "/tap_counts"):
+                if path in ("/home", "/nudge", "/click", "/press", "/tap", "/tap_counts", "/wheel", "/drag"):
                     activity.note_calib(25.0)
                 with state.lock:
+                    if path == "/autocalib":
+                        from .autocalib import auto_calibrate
+
+                        res = auto_calibrate(
+                            state.link, state.calib, state.base, state.device, busy_seconds=25.0
+                        )
+                        state.reload()
+                        return self._send(
+                            200 if res.get("ok") else 409,
+                            {"code": 0 if res.get("ok") else 2, "data": res},
+                        )
+                    if path == "/wheel":
+                        delta = int(body.get("delta") or 0)
+                        state.link.wheel(delta)
+                        return self._send(200, {"code": 0, "data": {"delta": delta}})
+                    if path == "/drag":
+                        dx = int(body.get("dx") or 0)
+                        dy = int(body.get("dy") or 0)
+                        state.link.drag(dx, dy)
+                        return self._send(200, {"code": 0, "data": {"dx": dx, "dy": dy}})
                     if path == "/state":
                         state.reload()
                         return self._send(200, {
@@ -164,8 +186,14 @@ def _handler(state: _State):
     return Handler
 
 
-def start(link: Any, calib_path: str | Path, port: int = 8011) -> ThreadingHTTPServer:
-    state = _State(link, Path(calib_path))
+def start(
+    link: Any,
+    calib_path: str | Path,
+    port: int = 8011,
+    base: str = "http://127.0.0.1:8000",
+    device: str = "iphone12",
+) -> ThreadingHTTPServer:
+    state = _State(link, Path(calib_path), base=base, device=device)
     srv = ThreadingHTTPServer(("127.0.0.1", int(port)), _handler(state))
     t = threading.Thread(target=srv.serve_forever, name="wxai-control", daemon=True)
     t.start()

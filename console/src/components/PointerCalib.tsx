@@ -97,6 +97,24 @@ export default function PointerCalib({ device, frameSrc }: { device: string; fra
 
   const clickTest = () => post('click').catch((e) => message.error(String(e.message || e)));
 
+  const autoCalib = async () => {
+    setBusy(true);
+    try {
+      const r = await fetch(`${API}/ios/${device}/autocalib`, { method: 'POST' });
+      const j = await r.json();
+      if (j?.data?.ok) {
+        message.success(`自动校准完成：${j.data.points} 个点`);
+        load();
+      } else {
+        message.error(j?.data?.error || '自动校准失败（手机是否锁屏/指针隐藏？）');
+      }
+    } catch (e) {
+      message.error(String((e as Error).message || e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const record = async () => {
     if (!name.trim()) {
       message.warning('先给这个点起个名字');
@@ -159,8 +177,9 @@ export default function PointerCalib({ device, frameSrc }: { device: string; fra
   };
 
   const has = (n: string) => anchors.some((a) => a.name === n);
-  const inputReady = has('inputOpen') || has('chatInput');
-  const mentionReady = inputReady && has('mentionSearch') && has('mentionFirst');
+  const auto = anchors.some((a) => a.name.startsWith('auto_'));
+  const inputReady = auto || has('inputOpen') || has('chatInput');
+  const mentionReady = auto || (inputReady && has('mentionSearch') && has('mentionFirst'));
   const h = imgRef.current?.naturalHeight || 1384;
   const ys = anchors.map((a) => a.py);
   const quoteReady =
@@ -192,6 +211,7 @@ export default function PointerCalib({ device, frameSrc }: { device: string; fra
           </Space>
           <Space wrap style={{ marginBottom: 12 }}>
             <Button onClick={home} disabled={busy}>归位（右上角）</Button>
+            <Button type="primary" onClick={autoCalib} disabled={busy}>自动校准（5 点）</Button>
             <Button onClick={clickTest} disabled={busy}>单击测试</Button>
             <span className="text-sub">步长</span>
             <InputNumber min={1} max={64} value={step} onChange={(v) => setStep(Number(v) || 8)} style={{ width: 70 }} />
@@ -218,13 +238,12 @@ export default function PointerCalib({ device, frameSrc }: { device: string; fra
             <Button type="primary" icon={<SaveOutlined />} onClick={record} disabled={busy}>记录锚点</Button>
           </Space>
           <div className="text-sub" style={{ marginTop: 8 }}>
-            必记：<b>inputClosed</b>（键盘未弹出时输入框）、<b>inputOpen</b>（键盘弹出后输入框）、
-            <b>mentionSearch</b>（@ 面板搜索框）、<b>mentionFirst</b>（第一个结果）；
-            自动进群/引用还需 <b>chatBack</b>，且锚点上下分布。
+            点「自动校准（5 点）」即可：归位后自动采样红点，不需要手点预览。
+            手动锚点只在想微调时再记；自动进群/引用已内置闭环修正。
           </div>
           <Space style={{ marginTop: 8 }} wrap>
             <Tag color={mentionReady ? 'green' : 'orange'}>
-              {mentionReady ? '反@ 锚点就绪' : '反@ 缺 inputOpen/Search/First'}
+              {mentionReady ? (auto ? '反@ 自动校准就绪' : '反@ 锚点就绪') : '反@ 缺 inputOpen/Search/First'}
             </Tag>
             <Tag color={quoteReady ? 'green' : 'orange'}>{quoteReady ? '引用 映射就绪' : '引用 映射不足'}</Tag>
           </Space>

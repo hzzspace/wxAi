@@ -190,6 +190,10 @@ static void handle(cJSON *root)
     } else if (strcmp(cmd, "wheel") == 0) {
         hid_mouse_wheel(jint(root, "delta", 0));
         ack_ok();
+    } else if (strcmp(cmd, "drag") == 0) {
+        hid_mouse_drag(jint(root, "dx", 0), jint(root, "dy", 0),
+                       jint(root, "step", 32), jint(root, "delay", 8));
+        ack_ok();
     } else if (strcmp(cmd, "key") == 0) {
         uint8_t code = hid_keycode_from_name(jstr(root, "code", ""));
         if (!code) {

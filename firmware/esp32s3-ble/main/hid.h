@@ -26,7 +26,8 @@ void hid_mouse_slow(int dx, int dy, int step, int delay_ms);
 void hid_mouse_press(uint16_t hold_ms);
 void hid_mouse_click(uint8_t button, int count);
 void hid_mouse_wheel(int delta);
-
+/* 拖拽：按下左键 → 相对移动 → 松开，用于列表滚动 */
+void hid_mouse_drag(int dx, int dy, int step, int delay_ms);
 void hid_set_persona(const char *level);
 
 /* 名称 → USB HID usage / 修饰键位；未识别返回 0 */

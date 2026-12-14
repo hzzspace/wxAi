@@ -443,6 +443,36 @@ void hid_mouse_wheel(int delta)
     xSemaphoreGive(s_mtx);
 }
 
+void hid_mouse_drag(int dx, int dy, int step, int delay_ms)
+{
+    if (!s_mtx) return;
+    if (step < 1) step = 8;
+    if (step > 64) step = 64;
+    if (delay_ms < 4) delay_ms = 4;
+    if (delay_ms > 40) delay_ms = 40;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    s_buttons |= 0x01;
+    mouse_send(s_buttons, 0, 0, 0);
+    vTaskDelay(pdMS_TO_TICKS(40));
+    while (dx != 0 || dy != 0) {
+        int sx = 0, sy = 0;
+        if (dx > 0) { sx = dx > step ? step : dx; }
+        else if (dx < 0) { sx = dx < -step ? -step : dx; }
+        if (dy > 0) { sy = dy > step ? step : dy; }
+        else if (dy < 0) { sy = dy < -step ? -step : dy; }
+        mouse_send(s_buttons, sx, sy, 0);
+        s_last_px_x += sx;
+        s_last_px_y += sy;
+        dx -= sx;
+        dy -= sy;
+        vTaskDelay(pdMS_TO_TICKS(delay_ms));
+    }
+    vTaskDelay(pdMS_TO_TICKS(60));
+    s_buttons &= (uint8_t)~0x01;
+    mouse_send(s_buttons, 0, 0, 0);
+    xSemaphoreGive(s_mtx);
+}
+
 /* ---- persona / 序列号 ---- */
 
 void hid_set_persona(const char *level)

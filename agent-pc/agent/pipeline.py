@@ -101,6 +101,7 @@ class Pipeline:
         self._last_queue_poll = 0.0
         self._last_mention = 0.0
         self._last_rotate = 0.0
+        self._last_list_scan = 0.0
         self._list_seen: dict[str, float] = {}
         try:
             from .inspector import QueueClient
@@ -287,6 +288,11 @@ class Pipeline:
         mark("done", reply=actual)
         if self.events:
             self.events.reply_sent(group, question, answer, trace_id)
+        if getattr(self.cfg, "patrol_mode", False):
+            try:
+                self.session.go_list()
+            except Exception:  # noqa: BLE001
+                pass
         return {"ok": True, "decision": "answer", "answer": answer, "sent": sent, "text": actual, "traceId": trace_id}
 
     def handle_quick(
@@ -347,11 +353,33 @@ class Pipeline:
             if str((sent or {}).get("via") or "") in ("at", "quote"):
                 self.events.bump("reverseAtSender")
             self.events.reply_sent(spec.name, line.text, answer, trace_id)
+        if getattr(self.cfg, "patrol_mode", False):
+            try:
+                self.session.go_list()
+            except Exception:  # noqa: BLE001
+                pass
         return {"ok": True, "decision": "answer", "quick": True, "answer": answer, "sent": sent, "traceId": trace_id}
 
     # ------------------------------------------------------------------ 循环
     def _scan_list(self) -> int:
-        """巡检会话列表，把 [有人@我]+触发词 的群写入巡检队列。"""
+        """巡检会话列表，把 [有人@我]+触发词 的群写入巡检队列。
+
+        先用左下角微信图标 + 画面签名判断是否变化：没变化就跳过整页 OCR，
+        避免 300ms 一次的高频 OCR 拖慢点击/发送。
+        """
+        probe = getattr(self.session, "page_changed", None)
+        if probe is not None:
+            try:
+                on_list, changed = probe()
+            except Exception as exc:  # noqa: BLE001
+                log.debug("列表变化检测失败：%s", exc)
+                on_list, changed = True, True
+            if not on_list:
+                return 0
+            now = time.time()
+            if not changed and now - self._last_list_scan < 2.5:
+                return 0
+            self._last_list_scan = now
         scan = getattr(self.session, "scan_list_mentions", None)
         if scan is None:
             return 0
@@ -375,10 +403,10 @@ class Pipeline:
                     matched = trig
                     break
             # 预览被截断时可能看不到触发词；只要有 [有人@我] 仍入队，进群后再核对
-            if spec.require_at and not matched and "有人@我" not in preview:
+            if spec.require_at and not matched and "有人@我" not in preview and "有人" not in preview:
                 continue
             key = hashlib.sha1(
-                f"{spec.id}|{it.get('sender')}".encode("utf-8")
+                f"{spec.id}|{it.get('sender')}|{body[:60]}".encode("utf-8")
             ).hexdigest()[:16]
             if now - self._list_seen.get(key, 0.0) < 300:
                 continue
@@ -428,7 +456,7 @@ class Pipeline:
         if self.queue is None:
             return False
         now = time.time()
-        if now - self._last_queue_poll < 2.0:
+        if now - self._last_queue_poll < 0.5:
             return False
         self._last_queue_poll = now
         try:
@@ -456,7 +484,7 @@ class Pipeline:
             title = self.session.title_text() or ""
             if not (spec.name in title or title in spec.name):
                 if not self.session.ensure_group(spec.name):
-                    self.queue.set_status(qid, "pending", error="未进入目标群（等待校准或手动打开）")
+                    self.queue.set_status(qid, "pending", error="未进入目标群（自动校准/列表识别失败：确认手机未锁屏、广播在推流）")
                     return True
 
             frame = self.session.fresh_frame()
@@ -624,6 +652,14 @@ class Pipeline:
                 frame = self.session.fresh_frame()
                 title = self.session.title_text(frame)
             if self._is_list_title(title):
+                if self._process_inspect_item():
+                    return True
+                pointer = getattr(self.session, "ensure_pointer", None)
+                if pointer is not None:
+                    try:
+                        pointer()
+                    except Exception as exc:  # noqa: BLE001
+                        log.debug("自动校准预热失败：%s", exc)
                 self._scan_list()
                 if self._process_inspect_item():
                     return True

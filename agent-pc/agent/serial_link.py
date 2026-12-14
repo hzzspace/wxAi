@@ -163,6 +163,15 @@ class SerialLink:
     def press(self, hold_ms: int = 800) -> dict:
         return self._request({"cmd": "press", "hold": int(hold_ms)}, timeout=hold_ms / 1000 + 1.0)
 
+    def wheel(self, delta: int) -> dict:
+        return self._request({"cmd": "wheel", "delta": int(delta)})
+
+    def drag(self, dx: int, dy: int, step: int = 32, delay_ms: int = 8) -> dict:
+        return self._request(
+            {"cmd": "drag", "dx": int(dx), "dy": int(dy), "step": int(step), "delay": int(delay_ms)},
+            timeout=max(1.5, (abs(dx) + abs(dy)) / 300 + 1.0),
+        )
+
     def click(self, button: str = "left", count: int = 1) -> dict:
         return self._request({"cmd": "click", "button": button, "count": count})
 

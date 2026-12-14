@@ -247,6 +247,15 @@ class Esp32Link:
     def release_all(self) -> dict:
         return self._send({"cmd": "release_all"}, retry=1)
 
+    def wheel(self, delta: int) -> dict:
+        return self._send({"cmd": "wheel", "delta": int(delta)}, retry=1)
+
+    def drag(self, dx: int, dy: int, step: int = 32, delay_ms: int = 8) -> dict:
+        return self._send(
+            {"cmd": "drag", "dx": int(dx), "dy": int(dy), "step": int(step), "delay": int(delay_ms)},
+            timeout=max(2.0, (abs(dx) + abs(dy)) / 300 + 1.0),
+        )
+
     def paste(self) -> dict:
         return self.key_tap("V", ["ctrl"], hold_ms=40)
 

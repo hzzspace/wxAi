@@ -1756,14 +1756,22 @@ async def websocket(ws: WebSocket):
 # 实时动作转发给 agent 的本地控制口 127.0.0.1:8011。
 # ----------------------------------------------------------------------------
 
-def _forward_control(action: str, payload: dict[str, Any] | None = None) -> dict:
+def _forward_control(action: str, payload: dict[str, Any] | None = None, timeout: float = 8.0) -> dict:
+    import urllib.error
     import urllib.request
 
     url = f"{AGENT_CONTROL}/{action}"
     body = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=8) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", "replace")
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return {"code": 1, "error": f"HTTP {exc.code}: {raw[:200]}"}
 
 
 @app.get("/api/v1/ios/{device}/calib")
@@ -1813,7 +1821,7 @@ async def ios_calib_delete(device: str, name: str):
 
 @app.post("/api/v1/ios/{device}/pointer/{action}")
 async def ios_pointer(device: str, action: str, request: Request):
-    if action not in ("home", "nudge", "click", "press", "tap", "tap_counts", "state"):
+    if action not in ("home", "nudge", "click", "press", "tap", "tap_counts", "state", "wheel", "drag"):
         raise HTTPException(404, "unknown action")
     try:
         body = await request.json()
@@ -1827,13 +1835,44 @@ async def ios_pointer(device: str, action: str, request: Request):
         raise HTTPException(503, f"agent 控制口不可用：{exc}") from exc
 
 
+@app.post("/api/v1/ios/{device}/autocalib")
+async def ios_autocalib(device: str):
+    """一键自动校准：home + 4 个已知移动 + 红色指针识别，写入 auto_* 锚点。"""
+    try:
+        result = await asyncio.to_thread(_forward_control, "autocalib", {}, 25.0)
+        ok = bool((result.get("data") or {}).get("ok"))
+        make_log(
+            "INFO" if ok else "WARN",
+            "校准",
+            f"[{device}] 自动校准{'成功' if ok else '失败'}：{(result.get('data') or {}).get('error') or ''}",
+            device=device,
+        )
+        return result
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(503, f"agent 控制口不可用：{exc}") from exc
+
+
 @app.post("/api/v1/ios/{device}/cursor")
-async def ios_pointer_cursor(device: str):
-    """从最新画面里找红色鼠标指针，返回像素坐标；找不到返回 None。"""
+async def ios_pointer_cursor(device: str, body: dict | None = None):
+    """从最新画面里找红色鼠标指针，返回像素坐标；找不到返回 None。
+
+    body 可带 {x,y} 作为预期位置提示：同时有多个红色圆点时选最近的那个。
+    画面超过 1.2s 没更新则视为过期，返回 stale，避免闭环校准用到旧帧。
+    """
     slot = IOS_DEVICES.get(device)
     jpeg = (slot or {}).get("jpeg") or IOS_LATEST.get("jpeg")
     if not jpeg:
         return {"code": 0, "data": None}
+    received = float((slot or {}).get("receivedAt") or 0.0)
+    if received and time.time() - received > 1.2:
+        return {"code": 0, "data": None, "stale": True}
+
+    hint = None
+    if isinstance(body, dict):
+        hx = body.get("x", body.get("hintX"))
+        hy = body.get("y", body.get("hintY"))
+        if isinstance(hx, (int, float)) and isinstance(hy, (int, float)):
+            hint = (float(hx), float(hy))
 
     def detect():
         import cv2
@@ -1843,29 +1882,42 @@ async def ios_pointer_cursor(device: str):
         if img is None:
             return None
         hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-        mask = cv2.inRange(hsv, (0, 120, 70), (10, 255, 255)) | cv2.inRange(
-            hsv, (170, 120, 70), (180, 255, 255)
+        mask = cv2.inRange(hsv, (0, 140, 90), (10, 255, 255)) | cv2.inRange(
+            hsv, (170, 140, 90), (180, 255, 255)
         )
         n, _labels, stats, cents = cv2.connectedComponentsWithStats(mask, 8)
-        best = None
+        cands = []
         for i in range(1, n):
             area = int(stats[i, 4])
             w = int(stats[i, 2])
             h = int(stats[i, 3])
-            if area < 150 or area > 2500 or w < 10 or h < 10 or w > 60 or h > 60:
+            if area < 120 or area > 3000 or w < 9 or h < 9 or w > 60 or h > 60:
                 continue
             ratio = w / max(1, h)
             if ratio < 0.55 or ratio > 1.8:
                 continue
-            if best is None or area > best[2]:
-                best = (int(cents[i][0]), int(cents[i][1]), area)
-        if best is None:
+            cands.append((int(cents[i][0]), int(cents[i][1]), area))
+        if not cands:
             return None
-        return {"x": best[0], "y": best[1], "area": best[2], "width": img.shape[1], "height": img.shape[0]}
+        best = max(cands, key=lambda c: c[2])
+        if hint is not None:
+            nearest = min(cands, key=lambda c: (c[0] - hint[0]) ** 2 + (c[1] - hint[1]) ** 2)
+            dist2 = (nearest[0] - hint[0]) ** 2 + (nearest[1] - hint[1]) ** 2
+            if dist2 <= 260.0 ** 2:
+                best = nearest
+        return {
+            "x": best[0],
+            "y": best[1],
+            "area": best[2],
+            "width": img.shape[1],
+            "height": img.shape[0],
+        }
 
     data = await asyncio.to_thread(detect)
     if data is not None:
-        slot["cursor"] = data
-    else:
-        data = (slot or {}).get("cursor")
-    return {"code": 0, "data": data}
+        slot["cursor"] = {**data, "at": time.time()}
+        return {"code": 0, "data": data}
+    cached = (slot or {}).get("cursor")
+    if cached and time.time() - float(cached.get("at") or 0) < 0.8:
+        return {"code": 0, "data": cached, "cached": True}
+    return {"code": 0, "data": None}

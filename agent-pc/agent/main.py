@@ -203,7 +203,13 @@ def cmd_run(cfg: AgentConfig, once: bool) -> int:
         from .control_server import start as start_control
 
         calib = Path("profiles") / f"calib_{getattr(cfg, 'ios_device_name', 'iphone12')}.json"
-        start_control(link, calib, int(os.environ.get("WXAI_CONTROL_PORT", "8011")))
+        start_control(
+            link,
+            calib,
+            int(os.environ.get("WXAI_CONTROL_PORT", "8011")),
+            base=getattr(cfg, "ios_url", "http://127.0.0.1:8000"),
+            device=getattr(cfg, "ios_device_name", "iphone12"),
+        )
     except Exception as exc:  # noqa: BLE001
         log.warning("本地控制口未启动（不影响回复）：%s", exc)
 
