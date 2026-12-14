@@ -80,9 +80,11 @@ final class KeyboardViewController: UIInputViewController {
         strip.addSubview(statusDot)
 
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
-        statusLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        statusLabel.font = .systemFont(ofSize: 11, weight: .medium)
         statusLabel.textColor = .secondaryLabel
         statusLabel.text = "未连接"
+        statusLabel.adjustsFontSizeToFitWidth = true
+        statusLabel.minimumScaleFactor = 0.7
         strip.addSubview(statusLabel)
 
         reconnectButton.translatesAutoresizingMaskIntoConstraints = false
@@ -303,7 +305,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private func connect() {
         guard hasFullAccess else {
-            statusLabel.text = "需完全访问"
+            statusLabel.text = "需完全访问：设置→键盘→wxAi Keyboard"
             statusDot.backgroundColor = .systemOrange
             return
         }
@@ -342,7 +344,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private func updateStatus() {
         if !hasFullAccess {
-            statusLabel.text = "需完全访问"
+            statusLabel.text = "需完全访问：设置→键盘→wxAi Keyboard"
             statusDot.backgroundColor = .systemOrange
             return
         }

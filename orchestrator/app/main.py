@@ -1117,7 +1117,8 @@ async def ios_config_set(device: str, body: FrameConfig):
             else:
                 slot["codecProbe"] = {}
         elif key == "bitrate":
-            cfg["bitrate"] = max(800_000, min(int(val), 12_000_000))
+            iv = int(val)
+            cfg["bitrate"] = 0 if iv <= 0 else max(800_000, min(iv, 12_000_000))
     slot["config"] = cfg
     # 用户刚改了目标：先按用户目标跑，稳定后再由自动码率调
     slot["adaptLevel"] = 0

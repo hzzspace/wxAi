@@ -364,6 +364,12 @@ struct DashboardView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
+            Label("锁屏 / 低电量模式会中断广播：设置 → 显示与亮度 → 自动锁定 → 永不。",
+                  systemImage: "lock.open")
+                .font(.system(size: 11))
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
             Divider().opacity(0.35)
             HStack {
                 Text("画质预设").font(.system(size: 12)).foregroundColor(.secondary)
@@ -412,6 +418,10 @@ struct DashboardView: View {
         }
         if model.ext.available && model.ext.active && !model.ext.ws {
             out.append("广播在跑但 WebSocket 没连上：检查 PC 的 8000 端口是否被 Windows 防火墙拦住。")
+        }
+        if model.ext.available, model.ext.active, model.ext.frames > 0,
+           let age = model.ext.frameAge, age > 10 {
+            out.append("广播扩展已经 \(Int(age)) 秒没有发帧：可能被系统回收，回到控制中心重新开始广播。")
         }
         if let ms = model.latencyMs, ms > 800 {
             out.append("延迟 \(ms)ms 仍然偏高：把手机靠近路由器、优先 5GHz；或再点「流畅」。")

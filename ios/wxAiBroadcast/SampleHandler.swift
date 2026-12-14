@@ -277,7 +277,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     private func ensureEncoder(w: Int, h: Int) -> H264Encoder? {
         let fps = max(1, cfgFps)
-        let autoBitrate = Int(Double(w * h) * 0.09 * Double(fps))
+        let autoBitrate = Int(Double(w * h) * 0.14 * Double(fps))
         let bitrate = min(8_000_000, max(1_000_000, cfgBitrate > 0 ? cfgBitrate : autoBitrate))
         let key = "\(w)x\(h)@\(fps)#\(bitrate)"
         if let enc = h264, h264Key == key { return enc }

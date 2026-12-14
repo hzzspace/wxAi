@@ -7,10 +7,16 @@ final class BroadcastTrigger: ObservableObject {
     fileprivate weak var picker: RPSystemBroadcastPickerView?
 
     func fire() {
-        guard let picker else { return }
-        for case let button as UIButton in picker.subviews {
-            button.sendActions(for: .touchUpInside)
+        guard let picker, let button = Self.firstButton(in: picker) else { return }
+        button.sendActions(for: .touchUpInside)
+    }
+
+    private static func firstButton(in view: UIView) -> UIButton? {
+        for sub in view.subviews {
+            if let button = sub as? UIButton { return button }
+            if let found = firstButton(in: sub) { return found }
         }
+        return nil
     }
 }
 
