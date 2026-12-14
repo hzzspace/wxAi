@@ -93,7 +93,7 @@ export default function PointerCalib({ device, frameSrc }: { device: string; fra
 
   useEffect(() => () => stopHold(), []);
 
-  const home = () => post('home').then(() => message.success('已归位（右下角）')).catch((e) => message.error(String(e.message || e)));
+  const home = () => post('home').then(() => message.success('已归位（右上角）')).catch((e) => message.error(String(e.message || e)));
 
   const clickTest = () => post('click').catch((e) => message.error(String(e.message || e)));
 
@@ -191,7 +191,7 @@ export default function PointerCalib({ device, frameSrc }: { device: string; fra
             <Button size="small" icon={<ReloadOutlined />} onClick={load}>刷新</Button>
           </Space>
           <Space wrap style={{ marginBottom: 12 }}>
-            <Button onClick={home} disabled={busy}>归位（右下角）</Button>
+            <Button onClick={home} disabled={busy}>归位（右上角）</Button>
             <Button onClick={clickTest} disabled={busy}>单击测试</Button>
             <span className="text-sub">步长</span>
             <InputNumber min={1} max={64} value={step} onChange={(v) => setStep(Number(v) || 8)} style={{ width: 70 }} />
