@@ -29,6 +29,7 @@ from pydantic import BaseModel
 
 from . import inspection as insp
 from . import esp32_probe
+from . import discovery as disc
 
 # ESP32 直连探测状态（后台每 3s 更新）
 ESP32_STATE: dict[str, Any] = {"connected": False, "ble": None, "ip": None, "reason": "init"}
@@ -194,6 +195,8 @@ def _on_h264_frame(device: str, arr, seq: int, width: int, height: int) -> None:
     slot["h264JpegAt"] = now
     slot["h264Seq"] = seq
     slot["h264Error"] = ""
+    slot["source"] = "ios"
+    slot["codecProbe"] = {}
     _push_preview(slot, jpeg, "jpeg")
 
 
@@ -219,7 +222,18 @@ def _hdmi_on_frame(jpeg: bytes, meta: dict) -> None:
     slot["meta"] = meta
     slot["receivedAt"] = ts
     slot["frameConnected"] = True
+    slot["source"] = "hdmi"
     _push_preview(slot, jpeg, "jpeg")
+
+
+def _pack_preview(jpeg: bytes, capture_ms: int | None) -> bytes:
+    """WXP2 + 服务器时间(u64) + 手机拍摄时间(u64) + JPEG。
+
+    captureMs 让控制台能自己判断画面新旧（排队的旧帧一眼可见），
+    而不是只看到「服务器刚发给我」的假新鲜时间。
+    """
+    cap = int(capture_ms or 0)
+    return b"WXP2" + struct.pack("<QQ", int(time.time() * 1000), cap) + jpeg
 
 
 def _ios_slot(device: str) -> dict[str, Any]:
@@ -235,6 +249,11 @@ def _ios_slot(device: str) -> dict[str, Any]:
             "subs": set(),
             "ws": None,
             "config": {},
+            "effective": {},
+            "adaptive": {},
+            "transitBase": None,
+            "caps": {},
+            "source": "ios",
             "video": b"",
             "videoMeta": {},
             "videoConfig": "",
@@ -246,6 +265,8 @@ def _ios_slot(device: str) -> dict[str, Any]:
 
 def _push_preview(slot: dict[str, Any], item: Any, kind: str = "video", key: bool = False) -> None:
     """把预览数据推给控制台。JPEG/配置只保留最新，视频帧满队列时丢非关键帧。"""
+    if kind == "jpeg":
+        item = _pack_preview(item, (slot.get("meta") or {}).get("ts"))
     for q in list(slot.get("subs") or ()):
         if kind in ("jpeg", "config"):
             try:
@@ -270,6 +291,164 @@ def _push_preview(slot: dict[str, Any], item: Any, kind: str = "video", key: boo
                     q.put_nowait(item)
                 except asyncio.QueueFull:
                     pass
+
+# ----------------------------------------------------------------------------
+# 画面自动码率：延迟高就降档，稳定就升档
+# ----------------------------------------------------------------------------
+
+DEFAULT_FRAME_CFG = {"fps": 20, "maxWidth": 480, "jpegQuality": 0.45, "codec": "auto", "bitrate": 0}
+
+# level 0 = 用户目标；越大越省带宽
+ADAPT_LEVELS = [
+    (1.00, 1.00, 1.00),
+    (0.85, 0.92, 0.90),
+    (0.70, 0.84, 0.80),
+    (0.55, 0.74, 0.70),
+    (0.42, 0.64, 0.60),
+]
+ADAPT_HIGH_MS = 450.0
+ADAPT_LOW_MS = 120.0
+ADAPT_MIN_FPS = 8
+ADAPT_MIN_WIDTH = 320
+ADAPT_MIN_QUALITY = 0.28
+
+def _ios_config(device: str) -> dict[str, Any]:
+    slot = _ios_slot(device)
+    target = dict(DEFAULT_FRAME_CFG)
+    target.update(slot.get("config") or {})
+    applied = slot.get("effective") or _effective_config(slot)
+    return {"code": 0, "data": {**target, "applied": applied, "adaptive": slot.get("adaptive") or {}}}
+
+
+def _effective_config(slot: dict[str, Any]) -> dict[str, Any]:
+    target = dict(DEFAULT_FRAME_CFG)
+    target.update(slot.get("config") or {})
+    level = max(0, min(int(slot.get("adaptLevel") or 0), len(ADAPT_LEVELS) - 1))
+    f, w, q = ADAPT_LEVELS[level]
+    caps = slot.get("caps") or {}
+    codec = str(target.get("codec") or "auto").lower()
+    if codec == "auto":
+        codec = "h264" if caps.get("h264") and not slot.get("h264Unsupported") else "jpeg"
+    elif codec == "h264" and slot.get("h264Unsupported"):
+        codec = "jpeg"
+    return {
+        "fps": max(ADAPT_MIN_FPS, min(60, round(int(target.get("fps") or 20) * f))),
+        "maxWidth": max(ADAPT_MIN_WIDTH, min(720, round(int(target.get("maxWidth") or 480) * w / 10) * 10)),
+        "jpegQuality": max(ADAPT_MIN_QUALITY, min(0.9, round(float(target.get("jpegQuality") or 0.45) * q, 2))),
+        "codec": codec,
+        "bitrate": int(target.get("bitrate") or 0),
+    }
+
+
+async def _push_frame_config(device: str, slot: dict[str, Any], eff: dict[str, Any], reason: str = "") -> None:
+    slot["effective"] = eff
+    ws = slot.get("ws")
+    if ws is not None:
+        try:
+            await ws.send_text(json.dumps({"type": "config", **eff}, ensure_ascii=False))
+        except Exception:  # noqa: BLE001
+            pass
+    if reason:
+        log = make_log("INFO", "画面", f"[{device}] {reason} → {eff['fps']}fps / {eff['maxWidth']}p / q{eff['jpegQuality']} / {eff['codec']}", device=device)
+        await hub.broadcast("log", log)
+
+
+async def _adaptive_tick(device: str, slot: dict[str, Any], now: float) -> None:
+    if slot.get("source") == "hdmi":
+        return
+    meta = slot.get("meta") or {}
+    ts = meta.get("ts")
+    seq = meta.get("seq")
+    fresh = slot.get("receivedAt") and now - float(slot["receivedAt"]) < 3.0
+    transit = None
+    if fresh and ts and float(ts) > 1e12 and seq != slot.get("adaptSeq"):
+        slot["adaptSeq"] = seq
+        transit = now * 1000.0 - float(ts)
+        base = slot.get("transitBase")
+        if base is None or transit < base:
+            base = transit
+        else:
+            base = base + (transit - base) * 0.002  # 缓慢跟随手机/PC 时钟漂移
+        slot["transitBase"] = base
+        qdelay = max(0.0, transit - base)
+    else:
+        prev = slot.get("adaptive") or {}
+        transit = prev.get("transitMs")
+        qdelay = float(prev.get("queueDelayMs") or 0.0)
+
+    level = int(slot.get("adaptLevel") or 0)
+    # 探测「装了旧版广播扩展、不支持 H.264」：4 秒内没收到 video-config/视频帧就回退
+    probe = slot.get("codecProbe") or {}
+    if probe.get("codec") == "h264" and not slot.get("h264Unsupported"):
+        if slot.get("videoConfig") or slot.get("videoAt"):
+            slot["codecProbe"] = {}
+        elif now - float(probe.get("at") or 0) > 4:
+            slot["h264Unsupported"] = True
+            slot["codecProbe"] = {}
+            level = max(level, 1)
+            slot["adaptLevel"] = level
+            await _push_frame_config(device, slot, _effective_config(slot), "广播扩展不支持 H.264，已回退 JPEG")
+
+    high = int(slot.get("adaptHigh") or 0)
+    low = int(slot.get("adaptLow") or 0)
+    if qdelay > ADAPT_HIGH_MS:
+        high += 1
+        low = 0
+    elif qdelay < ADAPT_LOW_MS:
+        low += 1
+        high = 0
+    else:
+        high = 0
+        low = 0
+    slot["adaptHigh"], slot["adaptLow"] = high, low
+
+    changed = ""
+    if high >= 2 and level < len(ADAPT_LEVELS) - 1:
+        level += 1
+        slot["adaptHigh"] = slot["adaptLow"] = 0
+        changed = f"延迟 {round(qdelay)}ms 偏高，自动降码率 L{level}"
+    elif low >= 20 and level > 0:
+        level -= 1
+        slot["adaptHigh"] = slot["adaptLow"] = 0
+        changed = f"延迟稳定 {round(qdelay)}ms，自动升码率 L{level}"
+    slot["adaptLevel"] = level
+
+    eff = _effective_config(slot)
+    slot["adaptive"] = {
+        "level": level,
+        "transitMs": round(transit) if transit is not None else None,
+        "queueDelayMs": round(qdelay),
+        "transitBaseMs": round(slot.get("transitBase") or 0),
+        "fps": eff["fps"],
+        "maxWidth": eff["maxWidth"],
+        "jpegQuality": eff["jpegQuality"],
+        "codec": eff["codec"],
+        "h264Unsupported": bool(slot.get("h264Unsupported")),
+    }
+    if changed:
+        await _push_frame_config(device, slot, eff, changed)
+    elif eff != slot.get("effective"):
+        await _push_frame_config(device, slot, eff)
+
+
+async def _adaptive_loop() -> None:
+    while True:
+        await asyncio.sleep(1.0)
+        now = time.time()
+        for device, slot in list(IOS_DEVICES.items()):
+            try:
+                await _adaptive_tick(device, slot, now)
+            except Exception as exc:  # noqa: BLE001
+                slot["adaptiveError"] = str(exc)[:200]
+
+
+async def _ack_frame(ws: WebSocket, seq: int) -> None:
+    """帧回执：新版 iPhone 扩展用它做严格流控（最多 1 帧在途）；旧版会忽略。"""
+    try:
+        await ws.send_text(json.dumps({"type": "frame-ack", "seq": int(seq)}))
+    except Exception:  # noqa: BLE001
+        pass
+
 
 ROOT = Path(__file__).resolve().parents[2]
 AGENT_DIR = ROOT / "agent-pc"
@@ -309,34 +488,56 @@ def now_iso() -> str:
 # ----------------------------------------------------------------------------
 
 class Hub:
+    """控制台事件广播。
+
+    每个客户端一条独立发送队列：任何慢浏览器/卡住的标签页都不会阻塞收帧循环。
+    队列满时丢最旧消息（画面状态类事件本来就只关心最新值）。
+    """
+
     def __init__(self) -> None:
-        self.clients: set[WebSocket] = set()
+        self.clients: dict[WebSocket, asyncio.Queue] = {}
+        self.tasks: dict[WebSocket, asyncio.Task] = {}
         self.lock = asyncio.Lock()
+        self.dropped = 0
 
     async def connect(self, ws: WebSocket) -> None:
         await ws.accept()
+        q: asyncio.Queue = asyncio.Queue(maxsize=256)
         async with self.lock:
-            self.clients.add(ws)
+            self.clients[ws] = q
+        self.tasks[ws] = asyncio.create_task(self._writer(ws, q))
+
+    async def _writer(self, ws: WebSocket, q: asyncio.Queue) -> None:
+        try:
+            while True:
+                msg = await q.get()
+                await ws.send_text(msg)
+        except Exception:  # noqa: BLE001
+            await self.disconnect(ws)
 
     async def disconnect(self, ws: WebSocket) -> None:
         async with self.lock:
-            self.clients.discard(ws)
+            self.clients.pop(ws, None)
+        task = self.tasks.pop(ws, None)
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
 
     async def broadcast(self, channel: str, data: Any) -> None:
         msg = json.dumps({"ch": channel, "ts": int(time.time() * 1000), "data": data},
                          ensure_ascii=False)
-        dead: list[WebSocket] = []
         async with self.lock:
-            clients = list(self.clients)
-        for ws in clients:
+            pairs = list(self.clients.items())
+        for ws, q in pairs:
+            if q.full():
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+                self.dropped += 1
             try:
-                await ws.send_text(msg)
-            except Exception:
-                dead.append(ws)
-        if dead:
-            async with self.lock:
-                for ws in dead:
-                    self.clients.discard(ws)
+                q.put_nowait(msg)
+            except asyncio.QueueFull:
+                self.dropped += 1
 
 
 hub = Hub()
@@ -360,11 +561,16 @@ def make_log(level: str, node: str, msg: str, account: str = "胡了", device: s
 async def lifespan(app: FastAPI):
     # 不再生成任何模拟日志：日志只来自真实 agent 事件 / 人工操作
     task = asyncio.create_task(_esp32_loop())
+    adaptive = asyncio.create_task(_adaptive_loop())
     asyncio.create_task(asyncio.to_thread(_hdmi_auto_start))
+    disco = await disc.start(int(os.environ.get("WXAI_API_PORT", "8000")))
     try:
         yield
     finally:
         task.cancel()
+        adaptive.cancel()
+        if disco is not None:
+            disco.close()
         if HDMI is not None:
             try:
                 HDMI.stop()
@@ -728,11 +934,21 @@ async def ios_frame_ws(ws: WebSocket):
     slot = _ios_slot(device)
     slot["frameConnected"] = True
     slot["ws"] = ws
+    slot["source"] = "ios"
+    slot["transitBase"] = None  # 新连接重新估计手机/PC 时钟基线
+    slot["adaptSeq"] = None
+    slot["videoConfig"] = ""
+    slot["videoAt"] = 0.0
+    if not slot.get("receivedAt"):
+        slot["adaptLevel"] = 1  # 首次先保守一档，稳定后再升
     IOS_FRAME_CONNECTED = True
     try:
         try:
-            cfg = _ios_config(device).get("data") or {}
-            await ws.send_text(json.dumps({"type": "config", **cfg}, ensure_ascii=False))
+            eff = _effective_config(slot)
+            slot["effective"] = eff
+            if eff.get("codec") == "h264" and not slot.get("h264Unsupported"):
+                slot["codecProbe"] = {"codec": "h264", "at": time.time()}
+            await ws.send_text(json.dumps({"type": "config", **eff}, ensure_ascii=False))
         except Exception:  # noqa: BLE001
             pass
         while True:
@@ -747,11 +963,17 @@ async def ios_frame_ws(ws: WebSocket):
                 if len(raw_bytes) > 28 and raw_bytes[:4] == b"WXH1":
                     vseq, vts, vw, vh, vflags = struct.unpack_from("<IQIII", raw_bytes, 4)
                     key = bool(vflags & 1)
+                    await _ack_frame(ws, vseq)
+                    caps = dict(slot.get("caps") or {})
+                    caps["h264"] = True
+                    slot["caps"] = caps
+                    slot["h264Unsupported"] = False
                     slot["video"] = raw_bytes
                     slot["videoMeta"] = {
                         "seq": vseq, "ts": vts, "width": vw, "height": vh, "key": key, "codec": "h264"
                     }
                     slot["videoAt"] = time.time()
+                    slot["codecProbe"] = {}
                     _push_preview(slot, raw_bytes, "video", key=key)
                     try:
                         _decoder_for(device).feed(raw_bytes[28:], key=key)
@@ -763,10 +985,22 @@ async def ios_frame_ws(ws: WebSocket):
                     seq, ts, w, h = struct.unpack_from("<IQII", raw_bytes, 4)
                     meta = {"seq": seq, "ts": ts, "width": w, "height": h}
                     jpeg = raw_bytes[24:]
+                    await _ack_frame(ws, seq)
             elif packet.get("text"):
                 try:
                     msg = json.loads(packet["text"])
                 except json.JSONDecodeError:
+                    continue
+                if msg.get("type") == "hello":
+                    slot["caps"] = {
+                        "h264": bool(msg.get("h264", True)),
+                        "version": str(msg.get("version") or ""),
+                    }
+                    slot["h264Unsupported"] = False if msg.get("h264") else True
+                    slot["codecProbe"] = {}
+                    eff = _effective_config(slot)
+                    if eff != slot.get("effective"):
+                        await _push_frame_config(device, slot, eff)
                     continue
                 if msg.get("type") == "video-config":
                     slot["videoConfig"] = packet["text"]
@@ -807,10 +1041,13 @@ async def ios_frame_ws(ws: WebSocket):
             slot["meta"] = meta
             slot["receivedAt"] = time.time()
             _push_preview(slot, jpeg, "jpeg")
-            await hub.broadcast(
-                "ios",
-                {"device": device, **meta, "bytes": len(jpeg), "receivedAt": IOS_LATEST["receivedAt"]},
-            )
+            # 控制台状态事件最多 2 次/秒，避免每帧都给浏览器制造无谓负担
+            if slot["receivedAt"] - float(slot.get("lastIosEvent") or 0) >= 0.5:
+                slot["lastIosEvent"] = slot["receivedAt"]
+                await hub.broadcast(
+                    "ios",
+                    {"device": device, **meta, "bytes": len(jpeg), "receivedAt": slot["receivedAt"]},
+                )
     except WebSocketDisconnect:
         pass
     finally:
@@ -821,29 +1058,24 @@ async def ios_frame_ws(ws: WebSocket):
 
 @app.websocket("/ws/ios/preview")
 async def ios_preview_ws(ws: WebSocket):
-    """控制台平滑预览：只推二进制 JPEG，队列只保留最新一帧；带服务器时间戳用于测显示延迟。"""
+    """控制台预览：只推最新帧（WXP2 带手机拍摄时间），慢客户端不会拖住收帧。"""
     await ws.accept()
     device = ws.query_params.get("device", "iphone12")
     slot = _ios_slot(device)
     q: asyncio.Queue = asyncio.Queue(maxsize=16)
     slot.setdefault("subs", set()).add(q)
 
-    def pack(jpeg: bytes) -> bytes:
-        return b"WXP1" + struct.pack("<Q", int(time.time() * 1000)) + jpeg
-
     try:
         if slot.get("videoConfig"):
             await ws.send_text(slot["videoConfig"])
         if slot.get("jpeg"):
-            await ws.send_bytes(pack(slot["jpeg"]))
+            await ws.send_bytes(_pack_preview(slot["jpeg"], (slot.get("meta") or {}).get("ts")))
         while True:
             item = await q.get()
             if isinstance(item, str):
                 await ws.send_text(item)
-            elif isinstance(item, (bytes, bytearray)) and bytes(item[:4]) == b"WXH1":
-                await ws.send_bytes(bytes(item))
             else:
-                await ws.send_bytes(pack(bytes(item)))
+                await ws.send_bytes(bytes(item))
     except (WebSocketDisconnect, RuntimeError):
         pass
     except Exception:  # noqa: BLE001
@@ -862,10 +1094,7 @@ class FrameConfig(BaseModel):
 
 @app.get("/api/v1/ios/{device}/config")
 async def ios_config_get(device: str):
-    slot = _ios_slot(device)
-    cfg = {"fps": 30, "maxWidth": 600, "jpegQuality": 0.52, "codec": "h264", "bitrate": 4_000_000}
-    cfg.update(slot.get("config") or {})
-    return {"code": 0, "data": cfg}
+    return _ios_config(device)
 
 
 @app.post("/api/v1/ios/{device}/config")
@@ -880,18 +1109,22 @@ async def ios_config_set(device: str, body: FrameConfig):
         elif key == "jpegQuality":
             cfg["jpegQuality"] = max(0.2, min(float(val), 0.9))
         elif key == "codec":
-            cfg["codec"] = "jpeg" if str(val).lower() == "jpeg" else "h264"
+            v = str(val).lower()
+            cfg["codec"] = v if v in ("auto", "jpeg", "h264") else "auto"
+            if cfg["codec"] == "h264":
+                slot["h264Unsupported"] = False
+                slot["codecProbe"] = {"codec": "h264", "at": time.time()}
+            else:
+                slot["codecProbe"] = {}
         elif key == "bitrate":
             cfg["bitrate"] = max(800_000, min(int(val), 12_000_000))
     slot["config"] = cfg
-    ws = slot.get("ws")
-    if ws is not None:
-        try:
-            await ws.send_text(json.dumps({"type": "config", **cfg}, ensure_ascii=False))
-        except Exception:  # noqa: BLE001
-            pass
-    make_log("INFO", "画面", f"[{device}] 画面参数已下发 {cfg}", device=device)
-    return {"code": 0, "data": cfg}
+    # 用户刚改了目标：先按用户目标跑，稳定后再由自动码率调
+    slot["adaptLevel"] = 0
+    slot["adaptHigh"] = slot["adaptLow"] = 0
+    eff = _effective_config(slot)
+    await _push_frame_config(device, slot, eff, f"{device} 参数已应用")
+    return {"code": 0, "data": {**cfg, "applied": eff, "adaptive": slot.get("adaptive") or {}}}
 
 
 class HdmiStartBody(BaseModel):
@@ -1053,6 +1286,7 @@ def _slot_summary(device: str, slot: dict[str, Any]) -> dict[str, Any]:
     meta = slot.get("meta") or {}
     now = time.time()
     age = round(now - slot["receivedAt"], 2) if slot.get("receivedAt") else None
+    adaptive = slot.get("adaptive") or {}
     return {
         "id": device,
         "frameConnected": bool(slot.get("frameConnected")),
@@ -1062,8 +1296,19 @@ def _slot_summary(device: str, slot: dict[str, Any]) -> dict[str, Any]:
         "width": meta.get("width"),
         "height": meta.get("height"),
         "age": age,
+        "ts": meta.get("ts"),
+        "receivedAt": slot.get("receivedAt") or None,
+        "jpegBytes": len(slot.get("jpeg") or b""),
+        "subs": len(slot.get("subs") or ()),
         "lastSeen": slot.get("receivedAt") or None,
         "decode": (H264_DECODERS.get(device).status() if H264_DECODERS.get(device) else None),
+        "latencyMs": adaptive.get("transitMs"),
+        "queueDelayMs": adaptive.get("queueDelayMs"),
+        "adaptive": adaptive,
+        "applied": slot.get("effective") or {},
+        "h264Unsupported": bool(slot.get("h264Unsupported")),
+        "extVersion": (slot.get("caps") or {}).get("version") or "",
+        "capsH264": bool((slot.get("caps") or {}).get("h264")),
     }
 
 

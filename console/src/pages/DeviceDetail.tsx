@@ -83,9 +83,11 @@ export default function DeviceDetail() {
   const [features, setFeatures] = useState<Record<string, any>>({});
   const [logs, setLogs] = useState<any[]>([]);
   const [frameSrc, setFrameSrc] = useState('');
+  const [latency, setLatency] = useState<number | null>(null);
+  const [tabKey, setTabKey] = useState('roi');
   const [hdmi, setHdmi] = useState<any>(null);
   const [hdmiScan, setHdmiScan] = useState<any[]>([]);
-  const [frameCfg, setFrameCfg] = useState<{ fps: number; maxWidth: number; jpegQuality: number; codec: string; bitrate?: number }>({ fps: 30, maxWidth: 600, jpegQuality: 0.52, codec: 'h264', bitrate: 4000000 });
+  const [frameCfg, setFrameCfg] = useState<{ fps: number; maxWidth: number; jpegQuality: number; codec: string; bitrate?: number }>({ fps: 20, maxWidth: 480, jpegQuality: 0.45, codec: 'auto', bitrate: 0 });
   const frameUrlRef = useRef('');
 
   const loadStatus = () =>
@@ -176,13 +178,13 @@ export default function DeviceDetail() {
   const live = !!status?.frameConnected && (status?.age ?? 999) < 25;
   const esp32 = control?.esp32 || {};
 
-  // 预加载轮询画面：只在拿到新图后替换，不闪白；约 8fps。
+  // 指针页的静态预览：只在指针页轮询；实时画面由上面的 FrameView 负责
   useEffect(() => {
     let alive = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const tick = async () => {
-      if (document.hidden) {
-        timer = setTimeout(tick, 600);
+      if (tabKey !== 'pointer' || document.hidden) {
+        timer = setTimeout(tick, 1000);
         return;
       }
       try {
@@ -198,7 +200,7 @@ export default function DeviceDetail() {
       } catch {
         /* keep last frame */
       }
-      if (alive) timer = setTimeout(tick, 600);
+      if (alive) timer = setTimeout(tick, 800);
     };
     tick();
     return () => {
@@ -209,7 +211,7 @@ export default function DeviceDetail() {
         frameUrlRef.current = '';
       }
     };
-  }, [id]);
+  }, [id, tabKey]);
 
   const pcEspText = esp32.connected
     ? `已连接${esp32.ip ? ' ' + esp32.ip : ''}`
@@ -284,7 +286,7 @@ export default function DeviceDetail() {
     <div style={{ width: 230, margin: '0 auto' }}>
       <div style={{ position: 'relative', borderRadius: 40, padding: 9, background: '#1d1d20', boxShadow: '0 18px 40px rgba(0,0,0,.35)' }}>
         <div style={{ position: 'relative', borderRadius: 32, overflow: 'hidden', aspectRatio: '1170 / 2532', background: '#000' }}>
-          <FrameView device={id || 'iphone12'} />
+          <FrameView device={id || 'iphone12'} onLatency={setLatency} />
           {!live && (
             <div style={{ position: 'absolute', inset: 0, background: 'rgba(0,0,0,.55)', display: 'grid', placeItems: 'center', color: '#c9d1e3', textAlign: 'center', padding: 20 }}>
               <div>
@@ -321,7 +323,20 @@ export default function DeviceDetail() {
       <div className="text-sub" style={{ fontSize: 12 }}>
         画面 {status?.width && status?.height ? `${status.width}×${status.height}` : '—'} · seq {status?.seq ?? '-'} ·{' '}
         {status?.age != null ? `${Number(status.age).toFixed(1)}s 前` : '无帧'}
+        {latency != null && (
+          <>
+            {' '}· 排队延迟{' '}
+            <b style={{ color: latency < 100 ? '#00b42a' : latency < 300 ? '#ff7d00' : '#f53f3f' }}>{latency}ms</b>
+          </>
+        )}
+        {status?.adaptive?.level > 0 && <> · 自动降档 L{status.adaptive.level}</>}
+        {status?.extVersion && <> · 扩展 v{status.extVersion}</>}
       </div>
+      {status?.h264Unsupported && (
+        <div className="text-sub" style={{ fontSize: 11, color: '#ff7d00', marginTop: 4 }}>
+          当前广播扩展不支持 H.264（旧安装包），已自动用 JPEG；重新安装新版扩展可启用 H.264。
+        </div>
+      )}
       <Space wrap style={{ marginTop: 10 }}>
         <Button size="small" icon={<SendOutlined />} onClick={sendTest}>测试键盘</Button>
         <Button size="small" icon={<FullscreenOutlined />} onClick={() => window.open(`${API}/ios/${id}/frame.jpg?t=${Date.now()}`, '_blank')}>
@@ -342,15 +357,16 @@ export default function DeviceDetail() {
       </Space>
       <Divider style={{ margin: '8px 0' }} />
       <Space wrap size={8}>
-        <span className="text-sub" style={{ fontSize: 12 }}>画面参数</span>
+        <span className="text-sub" style={{ fontSize: 12 }}>目标参数</span>
         <Select
           size="small"
-          value={frameCfg.codec || 'h264'}
-          style={{ width: 110 }}
+          value={frameCfg.codec || 'auto'}
+          style={{ width: 150 }}
           onChange={(v) => setFrameCfg((c) => ({ ...c, codec: v }))}
           options={[
-            { value: 'h264', label: 'H.264 流畅' },
-            { value: 'jpeg', label: 'JPEG 兜底' },
+            { value: 'auto', label: '编码 自动（推荐）' },
+            { value: 'h264', label: 'H.264（新版扩展）' },
+            { value: 'jpeg', label: 'JPEG（旧版兼容）' },
           ]}
         />
         <Select
@@ -359,6 +375,8 @@ export default function DeviceDetail() {
           style={{ width: 92 }}
           onChange={(v) => setFrameCfg((c) => ({ ...c, fps: v }))}
           options={[
+            { value: 15, label: '15 fps' },
+            { value: 20, label: '20 fps' },
             { value: 30, label: '30 fps' },
             { value: 40, label: '40 fps' },
             { value: 50, label: '50 fps' },
@@ -371,6 +389,7 @@ export default function DeviceDetail() {
           style={{ width: 110 }}
           onChange={(v) => setFrameCfg((c) => ({ ...c, maxWidth: v }))}
           options={[
+            { value: 400, label: '400p' },
             { value: 480, label: '480p' },
             { value: 540, label: '540p' },
             { value: 600, label: '600p' },
@@ -400,8 +419,30 @@ export default function DeviceDetail() {
           style={{ width: 78 }}
         />
         <Button size="small" type="primary" onClick={applyFrameCfg}>应用</Button>
-        <span className="text-sub" style={{ fontSize: 11 }}>60fps 自动降到 480p</span>
+        <Button
+          size="small"
+          onClick={async () => {
+            const preset = { fps: 15, maxWidth: 400, jpegQuality: 0.35, codec: 'jpeg' };
+            setFrameCfg(preset);
+            await fetch(`${API}/ios/${id}/config`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(preset),
+            });
+            loadFrameCfg();
+            message.success('已切到低延迟预设（15fps / 400p）');
+          }}
+        >
+          低延迟预设
+        </Button>
+        <span className="text-sub" style={{ fontSize: 11 }}>60fps 自动降到 480p；延迟高会自动降档</span>
       </Space>
+      <div className="text-sub" style={{ fontSize: 11, marginTop: 6 }}>
+        实际生效：{status?.applied?.maxWidth ?? '—'}p / {status?.applied?.fps ?? '—'}fps / q
+        {status?.applied?.jpegQuality ?? '—'} / {status?.applied?.codec ?? '—'}
+        {status?.adaptive?.level != null && <> · 自动档位 L{status.adaptive.level}</>}
+        {status?.adaptive?.queueDelayMs != null && <> · 排队 {status.adaptive.queueDelayMs}ms</>}
+      </div>
     </Card>
   );
 
@@ -425,7 +466,8 @@ export default function DeviceDetail() {
 
       <div className="panel" style={{ padding: 16, marginTop: 16 }}>
         <Tabs
-          defaultActiveKey="roi"
+          activeKey={tabKey}
+          onChange={setTabKey}
           items={[
             {
               key: 'roi',

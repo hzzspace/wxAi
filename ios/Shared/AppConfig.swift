@@ -107,4 +107,31 @@ enum SharedConfig {
     static func status(_ key: String) -> Any? {
         defaults.object(forKey: "status.\(key)")
     }
+
+    /// 跨进程读 App Group 前强制刷新一次，避免主 App 看到旧的缓存值。
+    static func reloadStatus() {
+        defaults.synchronize()
+    }
+
+    static func statusBool(_ key: String) -> Bool? {
+        (defaults.object(forKey: "status.\(key)") as? NSNumber)?.boolValue
+    }
+
+    static func statusInt(_ key: String) -> Int? {
+        (defaults.object(forKey: "status.\(key)") as? NSNumber)?.intValue
+    }
+
+    static func statusDouble(_ key: String) -> Double? {
+        (defaults.object(forKey: "status.\(key)") as? NSNumber)?.doubleValue
+    }
+
+    static func statusText(_ key: String) -> String? {
+        defaults.string(forKey: "status.\(key)")
+    }
+
+    /// 某个状态时间戳距今多少秒
+    static func statusAge(_ key: String) -> Double? {
+        guard let t = statusDouble(key), t > 0 else { return nil }
+        return Date().timeIntervalSince1970 - t
+    }
 }

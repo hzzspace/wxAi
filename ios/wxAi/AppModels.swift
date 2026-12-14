@@ -1,8 +1,28 @@
 import Foundation
 import Combine
 import SwiftUI
+import UIKit
 
 // MARK: - 数据模型
+
+struct AppliedFrame: Decodable {
+    var fps: Int?
+    var maxWidth: Int?
+    var jpegQuality: Double?
+    var codec: String?
+    var bitrate: Int?
+}
+
+struct AdaptiveInfo: Decodable {
+    var level: Int?
+    var transitMs: Int?
+    var queueDelayMs: Int?
+    var fps: Int?
+    var maxWidth: Int?
+    var jpegQuality: Double?
+    var codec: String?
+    var h264Unsupported: Bool?
+}
 
 struct IosStatus: Decodable {
     var frameConnected: Bool?
@@ -12,6 +32,13 @@ struct IosStatus: Decodable {
     var width: Int?
     var height: Int?
     var age: Double?
+    var latencyMs: Int?
+    var queueDelayMs: Int?
+    var jpegBytes: Int?
+    var applied: AppliedFrame?
+    var adaptive: AdaptiveInfo?
+    var h264Unsupported: Bool?
+    var src: String?
 }
 
 struct ServiceStatus: Decodable {
@@ -90,6 +117,31 @@ private struct Envelope<T: Decodable>: Decodable {
 
 // MARK: - 应用模型
 
+/// 广播扩展写回 App Group 的真实状态（主 App 直接读，不再靠 PC 猜测）
+struct ExtStatus: Equatable {
+    var available = false
+    var active = false
+    var ws = false
+    var frames = 0
+    var fps = 0
+    var width = 0
+    var height = 0
+    var jpegKB = 0
+    var codec = "—"
+    var encodeMs = 0
+    var ackTimeouts = 0
+    var lastError = ""
+    var frameAge: Double?
+    var updatedAge: Double?
+}
+
+struct FrameCfgBody: Encodable {
+    var fps: Int
+    var maxWidth: Int
+    var jpegQuality: Double
+    var codec: String
+}
+
 final class AppModel: ObservableObject {
     @Published var ios: IosStatus?
     @Published var control: ControlData?
@@ -99,6 +151,12 @@ final class AppModel: ObservableObject {
     @Published var lastError: String?
     @Published var toast: String?
 
+    // 扩展真实状态 + PC 可达性
+    @Published var ext = ExtStatus()
+    @Published var pcReachable: Bool?
+    @Published var pcRttMs: Int?
+    @Published var pcError: String?
+
     // 安装自检
     @Published var appGroupOK = SharedConfig.appGroupAvailable
     @Published var broadcastExt = false
@@ -106,15 +164,41 @@ final class AppModel: ObservableObject {
     @Published var foundExts: [String] = []
 
     private var timer: Timer?
+    private var ticks = 0
 
     var baseURL: URL? {
         let host = SharedConfig.host.trimmingCharacters(in: .whitespaces)
         return URL(string: "http://\(host):\(SharedConfig.port)")
     }
 
+    /// PC 端确认有画面在流动（不依赖 App Group，免费账号也准）
     var live: Bool {
         guard let ios else { return false }
         return (ios.frameConnected ?? false) && (ios.age ?? 999) < 10
+    }
+
+    /// 综合判断：扩展在推流 + WS 已连 + 最近有帧
+    var streaming: Bool {
+        if ext.available && ext.active {
+            return ext.ws && (ext.frameAge ?? 999) < 5
+        }
+        return live
+    }
+
+    /// 排队延迟：相对「链路最佳状态」多出来的等待，0 = 实时；比原始 transit 更好懂
+    var latencyMs: Int? { ios?.queueDelayMs ?? ios?.adaptive?.queueDelayMs }
+
+    var qualityText: String {
+        let w = ios?.applied?.maxWidth ?? ios?.width ?? 0
+        let f = ios?.applied?.fps ?? 0
+        guard w > 0 else { return "—" }
+        return "\(w)p · \(f)fps"
+    }
+
+    var trafficText: String {
+        guard let kb = ios?.jpegBytes, kb > 0, let fps = ios?.applied?.fps, fps > 0 else { return "—" }
+        let mbit = Double(kb) / 1024.0 * 8.0 * Double(fps)
+        return String(format: "%.1f Mbps", mbit)
     }
 
     var frameURL: URL? {
@@ -127,15 +211,99 @@ final class AppModel: ObservableObject {
 
     func start() {
         scanExtensions()
+        refreshExt()
         refresh()
+        ping()
         loadProfile()
         loadFeatures()
         loadLogs()
+        UIApplication.shared.isIdleTimerDisabled = true
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
-            self?.refresh()
-            self?.loadLogs()
+        ticks = 0
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            self.ticks += 1
+            self.refreshExt()
+            if self.ticks % 2 == 0 { self.refresh() }
+            if self.ticks % 4 == 0 { self.ping() }
+            if self.ticks % 5 == 0 { self.loadLogs() }
         }
+    }
+
+    /// 读取广播扩展写回的真实状态（App Group）
+    func refreshExt() {
+        guard appGroupOK else {
+            ext.available = false
+            return
+        }
+        SharedConfig.reloadStatus()
+        var s = ExtStatus()
+        s.available = true
+        s.active = SharedConfig.statusBool("active") ?? false
+        s.ws = SharedConfig.statusBool("ws") ?? false
+        s.frames = SharedConfig.statusInt("frames") ?? 0
+        s.fps = SharedConfig.statusInt("fps") ?? 0
+        s.width = SharedConfig.statusInt("width") ?? 0
+        s.height = SharedConfig.statusInt("height") ?? 0
+        s.jpegKB = SharedConfig.statusInt("jpegKB") ?? 0
+        s.codec = SharedConfig.statusText("codec") ?? "—"
+        s.encodeMs = SharedConfig.statusInt("encodeMs") ?? 0
+        s.ackTimeouts = SharedConfig.statusInt("ackTimeouts") ?? 0
+        s.lastError = SharedConfig.statusText("lastError") ?? ""
+        s.frameAge = SharedConfig.statusAge("frameAt")
+        s.updatedAge = SharedConfig.statusAge("updatedAt")
+        if ext != s { ext = s }
+    }
+
+    /// 主动探测 PC 是否可达（画面没开也能判断连接）
+    func ping() {
+        guard let base = baseURL, let url = URL(string: "\(base.absoluteString)/api/v1/health") else { return }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 3
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        let started = Date().timeIntervalSince1970
+        URLSession.shared.dataTask(with: req) { [weak self] _, resp, err in
+            let ms = Int((Date().timeIntervalSince1970 - started) * 1000)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if err == nil, (resp as? HTTPURLResponse)?.statusCode == 200 {
+                    self.pcReachable = true
+                    self.pcRttMs = ms
+                    self.pcError = nil
+                } else {
+                    self.pcReachable = false
+                    self.pcError = err?.localizedDescription ?? "HTTP \((resp as? HTTPURLResponse)?.statusCode ?? 0)"
+                }
+            }
+        }.resume()
+    }
+
+    /// 从 App 里直接改画面参数（服务端会热下发给广播扩展）
+    func applyFrameConfig(_ body: FrameCfgBody) {
+        post(path: "/api/v1/ios/\(SharedConfig.deviceName)/config", body: body) { [weak self] data in
+            guard let self else { return }
+            if let data, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let applied = obj["data"] as? [String: Any] {
+                let fps = applied["fps"] as? Int ?? body.fps
+                let w = applied["maxWidth"] as? Int ?? body.maxWidth
+                self.flash("已应用：\(w)p · \(fps)fps")
+            } else {
+                self.flash("参数已发送")
+            }
+            self.refresh()
+        }
+    }
+
+    func setLowLatency() {
+        applyFrameConfig(FrameCfgBody(fps: 15, maxWidth: 400, jpegQuality: 0.35, codec: "jpeg"))
+    }
+
+    func setBalanced() {
+        applyFrameConfig(FrameCfgBody(fps: 20, maxWidth: 480, jpegQuality: 0.45, codec: "jpeg"))
+    }
+
+    func setSharp() {
+        applyFrameConfig(FrameCfgBody(fps: 30, maxWidth: 600, jpegQuality: 0.55, codec: "jpeg"))
     }
 
     func scanExtensions() {
@@ -157,13 +325,16 @@ final class AppModel: ObservableObject {
     func stop() {
         timer?.invalidate()
         timer = nil
+        UIApplication.shared.isIdleTimerDisabled = false
     }
 
     // MARK: 读取
 
     func refresh() {
-        get(path: "/api/v1/ios/status", as: IosStatus.self) { [weak self] value in
-            self?.ios = value
+        let dev = SharedConfig.deviceName.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)
+            ?? "iphone12"
+        get(path: "/api/v1/ios/\(dev)/status", as: IosStatus.self) { [weak self] value in
+            if let value { self?.ios = value }
         }
         get(path: "/api/v1/control/status", as: ControlData.self) { [weak self] value in
             self?.control = value

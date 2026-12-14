@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react';
 
 /** 通过 WebSocket 接收帧：优先 H.264(WebCodecs)，兼容 JPEG 兜底。 */
-export default function FrameView({ device }: { device: string }) {
+export default function FrameView({ device, onLatency }: { device: string; onLatency?: (ms: number) => void }) {
   const ref = useRef<HTMLCanvasElement>(null);
 
   useEffect(() => {
@@ -12,6 +12,15 @@ export default function FrameView({ device }: { device: string }) {
     let needKey = true;
     let lastSeq = -1;
     let slow = 0;
+    let latencyBase = Number.POSITIVE_INFINITY;
+
+    const reportLatency = (captureMs: number) => {
+      if (!captureMs || !onLatency) return;
+      const raw = Date.now() - captureMs;
+      if (raw < latencyBase) latencyBase = raw;
+      const queue = Math.max(0, raw - latencyBase);
+      onLatency(Math.round(queue));
+    };
 
     const canvas = () => ref.current;
     const drawBitmap = async (blob: Blob, ts: number) => {
@@ -121,10 +130,17 @@ export default function FrameView({ device }: { device: string }) {
     };
 
     const handleJpeg = async (blob: Blob) => {
-      const head = new Uint8Array(await blob.slice(0, 12).arrayBuffer());
-      if (head[0] === 0x57 && head[1] === 0x58 && head[2] === 0x50 && head[3] === 0x31) {
-        const ts = Number(new DataView(head.buffer).getBigUint64(4, true));
-        await drawBitmap(blob.slice(12), ts);
+      const head = new Uint8Array(await blob.slice(0, 20).arrayBuffer());
+      const magic = head.length >= 4 ? String.fromCharCode(head[0], head[1], head[2], head[3]) : '';
+      if (magic === 'WXP2' && head.length >= 20) {
+        const view = new DataView(head.buffer);
+        const serverTs = Number(view.getBigUint64(4, true));
+        const captureMs = Number(view.getBigUint64(12, true));
+        reportLatency(captureMs);
+        await drawBitmap(blob.slice(20), serverTs);
+      } else if (magic === 'WXP1' && head.length >= 12) {
+        const serverTs = Number(new DataView(head.buffer).getBigUint64(4, true));
+        await drawBitmap(blob.slice(12), serverTs);
       } else {
         await drawBitmap(blob, 0);
       }

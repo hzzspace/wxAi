@@ -30,17 +30,56 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var pool: CVPixelBufferPool?
     private var poolW = 0
     private var poolH = 0
+    // 帧回执流控：PC 收到一帧才发下一帧，杜绝 TCP 缓冲区里排队几秒
+    private let ackLock = NSLock()
+    private var _awaitingAckAt: CFTimeInterval = 0
+    private var awaitingAckAt: CFTimeInterval {
+        get {
+            ackLock.lock()
+            defer { ackLock.unlock() }
+            return _awaitingAckAt
+        }
+        set {
+            ackLock.lock()
+            _awaitingAckAt = newValue
+            ackLock.unlock()
+        }
+    }
+    private var framesTotal = 0
+    private var framesSinceFps = 0
+    private var fpsWindowAt: CFTimeInterval = 0
+    private var lastStatusAt: CFTimeInterval = 0
+    private var encoderResetPending = false
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         SharedConfig.registerDefaults()
         SharedConfig.setStatus("ws", false)
+        SharedConfig.setStatus("active", true)
         SharedConfig.setStatus("startedAt", Date().timeIntervalSince1970)
+        SharedConfig.setStatus("frames", 0)
+        SharedConfig.setStatus("fps", 0)
+        SharedConfig.setStatus("jpegKB", 0)
+        SharedConfig.setStatus("codec", cfgCodec)
+        SharedConfig.setStatus("lastError", "")
         resetEncoder()
+        awaitingAckAt = 0
+        framesTotal = 0
+        framesSinceFps = 0
+        fpsWindowAt = CACurrentMediaTime()
+        lastStatusAt = 0
 
-        guard let url = SharedConfig.frameURL else { return }
+        guard let url = SharedConfig.frameURL else {
+            SharedConfig.setStatus("lastError", "服务器地址无效：\(SharedConfig.host):\(SharedConfig.port)")
+            return
+        }
         let client = WSClient(url: url)
-        client.onState = { ok in
+        client.onState = { [weak self, weak client] ok in
             SharedConfig.setStatus("ws", ok)
+            if ok {
+                client?.send(text: "{\"type\":\"hello\",\"h264\":true,\"version\":\"\(Self.appVersion)\"}")
+            } else {
+                self?.awaitingAckAt = 0
+            }
         }
         client.onError = { message in
             SharedConfig.setStatus("lastError", message)
@@ -48,15 +87,27 @@ final class SampleHandler: RPBroadcastSampleHandler {
         client.onText = { [weak self] text in
             self?.applyConfig(text)
         }
+        SharedConfig.setStatus("version", Self.appVersion)
         ws = client
         client.connect()
+    }
+
+    private static var appVersion: String {
+        let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        let b = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+        return "\(v) (\(b))"
     }
 
     /// 控制台通过 WebSocket 下发画面参数：保存即生效，不依赖 App Group。
     private func applyConfig(_ text: String) {
         guard let data = text.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              (obj["type"] as? String) == "config" else { return }
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        // 帧回执：只负责把「等回执」状态清掉
+        if (obj["type"] as? String) == "frame-ack" {
+            awaitingAckAt = 0
+            return
+        }
+        guard (obj["type"] as? String) == "config" else { return }
         if let v = obj["fps"] as? Int { cfgFps = max(1, min(v, 60)) }
         if let v = obj["maxWidth"] as? Int { cfgWidth = max(320, min(v, 720)) }
         if let v = obj["jpegQuality"] as? Double { cfgQuality = min(0.9, max(0.2, v)) }
@@ -65,18 +116,30 @@ final class SampleHandler: RPBroadcastSampleHandler {
             let next = v.lowercased() == "jpeg" ? "jpeg" : "h264"
             if next != cfgCodec {
                 cfgCodec = next
-                resetEncoder()
+                encoderResetPending = true  // 真正 reset 放到视频线程，避免和编码并发
             }
         }
         SharedConfig.setStatus("cfgFps", cfgFps)
         SharedConfig.setStatus("cfgWidth", cfgWidth)
         SharedConfig.setStatus("cfgCodec", cfgCodec)
+        SharedConfig.setStatus("codec", cfgCodec)
     }
 
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer, with sampleBufferType: RPSampleBufferType) {
         guard sampleBufferType == .video else { return }
 
         let now = CACurrentMediaTime()
+        if encoderResetPending {
+            encoderResetPending = false
+            resetEncoder()
+        }
+        // 等 PC 回执：最多 1 帧在途，延迟被 RTT 封顶；1.5s 无回执视为链路抖动，允许重发
+        if awaitingAckAt > 0 {
+            if now - awaitingAckAt < 1.5 { return }
+            awaitingAckAt = 0
+            let timeouts = (SharedConfig.statusDouble("ackTimeouts") ?? 0) + 1
+            SharedConfig.setStatus("ackTimeouts", Int(timeouts))
+        }
         // 固定帧率，不做空闲降频：流畅优先；参数可由控制台热下发。
         let maxFps = Double(min(cfgFps, 60))
         guard now - lastSentAt >= 1.0 / maxFps else { return }
@@ -111,6 +174,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
             // H.264 硬编码优先；初始化失败自动退回 JPEG。
             if cfgCodec == "h264", let encoder = ensureEncoder(w: outW, h: outH),
                let pb = makePixelBuffer(w: outW, h: outH) {
+                let renderStart = CACurrentMediaTime()
                 ciContext.render(
                     image,
                     to: pb,
@@ -121,11 +185,13 @@ final class SampleHandler: RPBroadcastSampleHandler {
                     pixelBuffer: pb,
                     presentationTime: CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
                 )
+                SharedConfig.setStatus("encodeMs", Int((CACurrentMediaTime() - renderStart) * 1000))
                 return
             }
 
             let quality = min(cfgQuality, highFps ? 0.45 : 0.52)
             let key = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
+            let encodeStart = CACurrentMediaTime()
             guard let jpeg = ciContext.jpegRepresentation(
                 of: image,
                 colorSpace: CGColorSpaceCreateDeviceRGB(),
@@ -164,12 +230,36 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 self.sendingFrame = false
                 self.sendLock.unlock()
             }
-            SharedConfig.setStatus("frameAt", Date().timeIntervalSince1970)
-            SharedConfig.setStatus("width", outW)
-            SharedConfig.setStatus("height", outH)
-            SharedConfig.setStatus("seq", seq)
-            SharedConfig.setStatus("jpegKB", jpeg.count / 1024)
+            noteFrameSent(w: outW, h: outH, bytes: jpeg.count, codec: "jpeg",
+                          encodeMs: Int((CACurrentMediaTime() - encodeStart) * 1000))
         }
+    }
+
+    // MARK: - 状态上报（限频，UserDefaults 跨进程写很贵）
+
+    private func noteFrameSent(w: Int, h: Int, bytes: Int, codec: String, encodeMs: Int) {
+        let now = CACurrentMediaTime()
+        awaitingAckAt = now
+        framesTotal += 1
+        framesSinceFps += 1
+
+        let elapsed = now - fpsWindowAt
+        if elapsed >= 1.0 {
+            let fps = Double(framesSinceFps) / max(0.001, elapsed)
+            SharedConfig.setStatus("fps", Int(fps.rounded()))
+            framesSinceFps = 0
+            fpsWindowAt = now
+        }
+        if now - lastStatusAt < 0.5 { return }
+        lastStatusAt = now
+        SharedConfig.setStatus("frameAt", Date().timeIntervalSince1970)
+        SharedConfig.setStatus("width", w)
+        SharedConfig.setStatus("height", h)
+        SharedConfig.setStatus("seq", seq)
+        SharedConfig.setStatus("jpegKB", bytes / 1024)
+        SharedConfig.setStatus("frames", framesTotal)
+        SharedConfig.setStatus("codec", codec)
+        SharedConfig.setStatus("encodeMs", encodeMs)
     }
 
     // MARK: - H.264
@@ -193,6 +283,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         guard let enc = H264Encoder(width: w, height: h, fps: fps, bitrate: bitrate) else {
             cfgCodec = "jpeg"
             SharedConfig.setStatus("codec", "jpeg")
+            ws?.send(text: "{\"type\":\"hello\",\"h264\":false,\"version\":\"\(Self.appVersion)\"}")
             return nil
         }
         enc.onConfig = { [weak self] avcc, codec in
@@ -276,17 +367,16 @@ final class SampleHandler: RPBroadcastSampleHandler {
             self.sendingFrame = false
             self.sendLock.unlock()
         }
-        SharedConfig.setStatus("frameAt", Date().timeIntervalSince1970)
-        SharedConfig.setStatus("width", w)
-        SharedConfig.setStatus("height", h)
-        SharedConfig.setStatus("seq", seq)
-        SharedConfig.setStatus("codec", "h264")
+        noteFrameSent(w: w, h: h, bytes: data.count, codec: "h264", encodeMs: 0)
     }
 
     override func broadcastFinished() {
         resetEncoder()
         ws?.disconnect()
+        awaitingAckAt = 0
+        SharedConfig.setStatus("active", false)
         SharedConfig.setStatus("ws", false)
+        SharedConfig.setStatus("fps", 0)
         SharedConfig.setStatus("stoppedAt", Date().timeIntervalSince1970)
     }
 

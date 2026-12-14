@@ -87,11 +87,11 @@ struct ContentView: View {
             // 连接指示
             VStack(spacing: 4) {
                 Circle()
-                    .fill(model.live ? Brand.success : Color(.systemGray3))
+                    .fill(model.streaming ? Brand.success : Color(.systemGray3))
                     .frame(width: 8, height: 8)
-                Text(model.live ? "LIVE" : "待命")
+                Text(model.streaming ? "LIVE" : "待命")
                     .font(.system(size: 9, weight: .semibold))
-                    .foregroundColor(model.live ? Brand.success : .secondary)
+                    .foregroundColor(model.streaming ? Brand.success : .secondary)
             }
             .padding(.bottom, 18)
         }
