@@ -223,20 +223,22 @@ class IosSession:
 
     def _tap_px_verified(self, px: int, py: int, tol: int = 7) -> bool:
         """闭环点按：home → 按映射走 → 识别红点 → 修正 1~2 次 → 点击。"""
-        px, py = self._scaled_px(px, py)
+        fx, fy = int(px), int(py)          # 当前帧像素（给 /cursor 提示）
+        cx, cy = self._scaled_px(fx, fy)   # 校准时使用的像素（给 counts_for）
         c = self._calib_obj()
-        got = c.counts_for(px, py)
+        got = c.counts_for(cx, cy)
         if not got:
             return False
         sx, sy = self._pixel_scale()
         self.link.home()
         self._move_counts(got[0], got[1])
         time.sleep(0.14)
-        cur = self._cursor_at(px, py)
+        cur = self._cursor_at(fx, fy)
         for _ in range(2):
             if cur is None:
                 break
-            ex, ey = px - cur[0], py - cur[1]
+            ccx, ccy = self._scaled_px(cur[0], cur[1])
+            ex, ey = cx - ccx, cy - ccy
             if abs(ex) <= tol and abs(ey) <= tol:
                 break
             cdx, cdy = int(round(ex * sx)), int(round(ey * sy))
@@ -244,24 +246,26 @@ class IosSession:
                 break
             self._move_counts(cdx, cdy, step=48)
             time.sleep(0.14)
-            cur = self._cursor_at(px, py) or cur
+            cur = self._cursor_at(fx, fy) or cur
         if cur is not None:
-            log.debug("点按 (%d,%d) 落点 (%d,%d)", px, py, cur[0], cur[1])
+            log.debug("点按 (%d,%d) 落点 (%d,%d)", fx, fy, cur[0], cur[1])
         self.link.click()
         return True
 
     def _press_px_verified(self, px: int, py: int, hold_ms: int = 850) -> bool:
-        px, py = self._scaled_px(px, py)
+        fx, fy = int(px), int(py)
+        cx, cy = self._scaled_px(fx, fy)
         c = self._calib_obj()
-        got = c.counts_for(px, py)
+        got = c.counts_for(cx, cy)
         if not got:
             return False
         self.link.home()
         self._move_counts(got[0], got[1])
         time.sleep(0.14)
-        cur = self._cursor_at(px, py)
+        cur = self._cursor_at(fx, fy)
         if cur is not None:
-            ex, ey = px - cur[0], py - cur[1]
+            ccx, ccy = self._scaled_px(cur[0], cur[1])
+            ex, ey = cx - ccx, cy - ccy
             if abs(ex) > 7 or abs(ey) > 7:
                 sx, sy = self._pixel_scale()
                 self._move_counts(int(round(ex * sx)), int(round(ey * sy)), step=48)
