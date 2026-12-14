@@ -417,7 +417,8 @@ export default function DeviceDetail() {
             { value: 0, label: '码率 自动' },
             { value: 2000000, label: '2 Mbps 省流' },
             { value: 3000000, label: '3 Mbps 高清' },
-            { value: 4000000, label: '4 Mbps 最高' },
+            { value: 4000000, label: '4 Mbps 最高（WiFi）' },
+            { value: 6000000, label: '6 Mbps（USB）' },
           ]}
         />
         <InputNumber

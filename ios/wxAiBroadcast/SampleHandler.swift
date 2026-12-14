@@ -108,7 +108,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
             ws?.send(text: "{\"type\":\"hello\",\"h264\":true,\"version\":\"\(Self.appVersion)\"}")
         }
         if let v = obj["fps"] as? Int { cfgFps = max(1, min(v, 60)) }
-        if let v = obj["maxWidth"] as? Int { cfgWidth = max(320, min(v, 720)) }
+        if let v = obj["maxWidth"] as? Int { cfgWidth = max(320, min(v, 900)) }
         if let v = obj["jpegQuality"] as? Double { cfgQuality = min(0.9, max(0.2, v)) }
         if let v = obj["bitrate"] as? Int, v > 0 { cfgBitrate = min(12_000_000, max(800_000, v)) }
         if let v = obj["codec"] as? String {
@@ -155,7 +155,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 .transformed(by: CGAffineTransform(translationX: -rect.minX, y: -rect.minY))
 
             let highFps = cfgFps >= 50
-            let maxW = CGFloat(min(cfgWidth, highFps ? 480 : 600))
+            // USB 直连/高质量时最高 720p；不再像早期那样一到 50fps 就砍到 480p
+            let maxW = CGFloat(min(cfgWidth, 900))
             if image.extent.width > maxW {
                 let scale = maxW / image.extent.width
                 image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))

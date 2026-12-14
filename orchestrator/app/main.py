@@ -347,14 +347,16 @@ def _effective_config(slot: dict[str, Any]) -> dict[str, Any]:
         codec = "h264" if caps.get("h264") and not slot.get("h264Unsupported") else "jpeg"
     elif codec == "h264" and slot.get("h264Unsupported"):
         codec = "jpeg"
-    fps = max(ADAPT_MIN_FPS, min(60, round(int(target.get("fps") or 20) * f)))
-    max_width = max(ADAPT_MIN_WIDTH, min(720, round(int(target.get("maxWidth") or 480) * w / 10) * 10))
-    # H.264 码率按实际分辨率/帧率自动算；高质量上限 4 Mbps（720p30 足够）
+    fps = max(ADAPT_MIN_FPS, min(60, round(int(target.get("fps") or 30) * f)))
+    max_width = max(ADAPT_MIN_WIDTH, min(720, round(int(target.get("maxWidth") or 720) * w / 10) * 10))
+    usb = slot.get("transport") == "usb"
+    # H.264 码率按实际分辨率/帧率自动算；USB 直连可以给到 6 Mbps
     est_height = max_width * 2.16
     auto_bitrate = int(max_width * est_height * fps * 0.14)
     target_bitrate = int(target.get("bitrate") or 0)
     bitrate = target_bitrate if target_bitrate > 0 else auto_bitrate
-    bitrate = max(1_000_000, min(bitrate, 4_000_000 if codec == "h264" else 5_000_000))
+    ceiling = 6_000_000 if usb else 4_000_000
+    bitrate = max(1_000_000, min(bitrate, ceiling if codec == "h264" else ceiling + 1_000_000))
     if not _ext_is_new(slot):
         bitrate = min(bitrate, 2_000_000)
     return {
@@ -1020,6 +1022,13 @@ async def ios_frame_ws(ws: WebSocket):
         return
     device = ws.query_params.get("device", "iphone")
     slot = _ios_slot(device)
+    peer = ""
+    try:
+        peer = str(ws.client.host or "") if ws.client else ""
+    except Exception:  # noqa: BLE001
+        peer = ""
+    # iPhone USB 个人热点网段：172.20.10.x；走 USB 时可以给更高画质
+    slot["transport"] = "usb" if peer.startswith("172.20.10.") else "lan"
     slot.setdefault("conns", set()).add(ws)
     slot["frameConnected"] = True
     slot["ws"] = ws
@@ -1429,6 +1438,7 @@ def _slot_summary(device: str, slot: dict[str, Any]) -> dict[str, Any]:
         "videoSeq": (slot.get("videoMeta") or {}).get("seq"),
         "videoKB": round(len(slot.get("video") or b"") / 1024, 1),
         "ackRttMs": slot.get("ackRttMs"),
+        "transport": slot.get("transport") or "lan",
     }
 
 
