@@ -43,4 +43,10 @@ enum AppLinks {
             UIApplication.shared.open(url)
         }
     }
+
+    static func openConsole() {
+        if let url = URL(string: "http://\(SharedConfig.host):5173") {
+            UIApplication.shared.open(url)
+        }
+    }
 }

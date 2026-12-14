@@ -26,6 +26,7 @@ struct DashboardView: View {
                 heroCard
                 metricsGrid
                 stepsCard
+                queueCard
                 broadcastCard
 
                 if !warnings.isEmpty {
@@ -159,7 +160,7 @@ struct DashboardView: View {
             StatTile(
                 label: "流量",
                 value: model.trafficText,
-                sub: "单帧 \(ios?.jpegBytes.map { "\($0 / 1024) KB" } ?? "—")",
+                sub: "单帧 \(jpegKBText)",
                 tint: Brand.warning,
                 icon: "antenna.radiowaves.left.and.right"
             )
@@ -208,6 +209,11 @@ struct DashboardView: View {
             return "\(codec) · 自动降档 L\(level)"
         }
         return codec
+    }
+
+    private var jpegKBText: String {
+        guard let kb = ios?.jpegBytes, kb > 0 else { return "—" }
+        return "\(kb / 1024) KB"
     }
 
     // MARK: - 四步链路
@@ -270,6 +276,53 @@ struct DashboardView: View {
     }
 
     // MARK: - 广播操作
+
+    private var queueCard: some View {
+        Card("巡检队列") {
+            HStack(spacing: 12) {
+                queueMetric("待处理", model.queueCounts?.pending ?? 0, Brand.warning)
+                queueMetric("处理中", model.queueCounts?.running ?? 0, Brand.primary)
+                queueMetric("已完成", model.queueCounts?.done ?? 0, Brand.success)
+                queueMetric("失败", model.queueCounts?.failed ?? 0, Brand.danger)
+            }
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(agent?.online == true ? Brand.success : Color(.systemGray4))
+                    .frame(width: 7, height: 7)
+                Text(agent?.online == true
+                     ? "Agent 在线 · \(agent?.dryRun == false ? "真实发送" : "dry-run 只记录")"
+                     : "Agent 离线：PC 上启动 agent 后自动接管")
+                    .font(.system(size: 12))
+                    .foregroundColor(.secondary)
+                Spacer()
+                Button {
+                    AppLinks.openConsole()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "macwindow")
+                        Text("控制台")
+                    }
+                    .font(.system(size: 12, weight: .semibold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Brand.purple.opacity(0.12))
+                    .foregroundColor(Brand.purple)
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func queueMetric(_ label: String, _ value: Int, _ tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label).font(.system(size: 11)).foregroundColor(.secondary)
+            Text("\(value)")
+                .font(.system(size: 22, weight: .bold, design: .rounded))
+                .foregroundColor(value > 0 ? tint : .secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
 
     private var broadcastCard: some View {
         Card("屏幕广播") {

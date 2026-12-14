@@ -238,6 +238,9 @@ struct SettingsView: View {
         Card("关于") {
             Text("wxAi Bridge · iPhone 瘦客户端")
                 .font(.system(size: 13, weight: .medium))
+            Text("版本 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundColor(.secondary)
             Text("本 App 不录像、不写文件、不请求相册权限。iPhone 只负责发帧和键盘写入，OCR/AI 全部在 PC 完成。")
                 .font(.system(size: 12))
                 .foregroundColor(.secondary)

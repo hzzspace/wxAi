@@ -298,19 +298,17 @@ def _push_preview(slot: dict[str, Any], item: Any, kind: str = "video", key: boo
 
 DEFAULT_FRAME_CFG = {"fps": 20, "maxWidth": 480, "jpegQuality": 0.45, "codec": "auto", "bitrate": 0}
 
-# level 0 = 用户目标；越大越省带宽
+# level 0 = 用户目标；越大越省带宽。最低 440p：再低会牺牲文字可读性/OCR。
 ADAPT_LEVELS = [
     (1.00, 1.00, 1.00),
-    (0.85, 0.92, 0.90),
-    (0.70, 0.84, 0.80),
-    (0.55, 0.74, 0.70),
-    (0.42, 0.64, 0.60),
+    (0.90, 0.96, 0.93),
+    (0.80, 0.92, 0.88),
 ]
-ADAPT_HIGH_MS = 450.0
-ADAPT_LOW_MS = 120.0
-ADAPT_MIN_FPS = 8
-ADAPT_MIN_WIDTH = 320
-ADAPT_MIN_QUALITY = 0.28
+ADAPT_HIGH_MS = 700.0
+ADAPT_LOW_MS = 250.0
+ADAPT_MIN_FPS = 14
+ADAPT_MIN_WIDTH = 440
+ADAPT_MIN_QUALITY = 0.38
 
 def _ios_config(device: str) -> dict[str, Any]:
     slot = _ios_slot(device)
@@ -356,6 +354,8 @@ async def _push_frame_config(device: str, slot: dict[str, Any], eff: dict[str, A
 async def _adaptive_tick(device: str, slot: dict[str, Any], now: float) -> None:
     if slot.get("source") == "hdmi":
         return
+    if not slot.get("receivedAt") or now - float(slot["receivedAt"]) > 5.0:
+        return  # 没画面时不要凭旧数据继续降档
     meta = slot.get("meta") or {}
     ts = meta.get("ts")
     seq = meta.get("seq")
@@ -403,7 +403,7 @@ async def _adaptive_tick(device: str, slot: dict[str, Any], now: float) -> None:
     slot["adaptHigh"], slot["adaptLow"] = high, low
 
     changed = ""
-    if high >= 2 and level < len(ADAPT_LEVELS) - 1:
+    if high >= 3 and level < len(ADAPT_LEVELS) - 1:
         level += 1
         slot["adaptHigh"] = slot["adaptLow"] = 0
         changed = f"延迟 {round(qdelay)}ms 偏高，自动降码率 L{level}"
@@ -1051,9 +1051,9 @@ async def ios_frame_ws(ws: WebSocket):
     except WebSocketDisconnect:
         pass
     finally:
-        IOS_FRAME_CONNECTED = False
         slot["frameConnected"] = False
         slot["ws"] = None
+        IOS_FRAME_CONNECTED = any(s.get("frameConnected") for s in IOS_DEVICES.values())
 
 
 @app.websocket("/ws/ios/preview")

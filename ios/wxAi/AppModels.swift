@@ -24,6 +24,19 @@ struct AdaptiveInfo: Decodable {
     var h264Unsupported: Bool?
 }
 
+struct QueueCounts: Decodable {
+    var pending: Int?
+    var running: Int?
+    var done: Int?
+    var failed: Int?
+    var skipped: Int?
+    var total: Int?
+}
+
+private struct QueueResponse: Decodable {
+    var summary: QueueCounts?
+}
+
 struct IosStatus: Decodable {
     var frameConnected: Bool?
     var keyboardClients: Int?
@@ -156,6 +169,7 @@ final class AppModel: ObservableObject {
     @Published var pcReachable: Bool?
     @Published var pcRttMs: Int?
     @Published var pcError: String?
+    @Published var queueCounts: QueueCounts?
 
     // 安装自检
     @Published var appGroupOK = SharedConfig.appGroupAvailable
@@ -214,6 +228,7 @@ final class AppModel: ObservableObject {
         refreshExt()
         refresh()
         ping()
+        loadQueue()
         loadProfile()
         loadFeatures()
         loadLogs()
@@ -227,6 +242,7 @@ final class AppModel: ObservableObject {
             if self.ticks % 2 == 0 { self.refresh() }
             if self.ticks % 4 == 0 { self.ping() }
             if self.ticks % 5 == 0 { self.loadLogs() }
+            if self.ticks % 5 == 0 { self.loadQueue() }
         }
     }
 
@@ -357,6 +373,18 @@ final class AppModel: ObservableObject {
         get(path: "/api/v1/logs?limit=120", as: [LogItem].self) { [weak self] value in
             if let value { self?.logs = value }
         }
+    }
+
+    func loadQueue() {
+        guard let base = baseURL, let url = URL(string: "\(base.absoluteString)/api/v1/inspect/queue") else { return }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 4
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        URLSession.shared.dataTask(with: req) { [weak self] data, _, err in
+            guard err == nil, let data,
+                  let resp = try? JSONDecoder().decode(QueueResponse.self, from: data) else { return }
+            DispatchQueue.main.async { self?.queueCounts = resp.summary }
+        }.resume()
     }
 
     // MARK: 写入

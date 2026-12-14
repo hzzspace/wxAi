@@ -50,6 +50,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var fpsWindowAt: CFTimeInterval = 0
     private var lastStatusAt: CFTimeInterval = 0
     private var encoderResetPending = false
+    private var helloSent = false
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         SharedConfig.registerDefaults()
@@ -67,19 +68,16 @@ final class SampleHandler: RPBroadcastSampleHandler {
         framesSinceFps = 0
         fpsWindowAt = CACurrentMediaTime()
         lastStatusAt = 0
+        helloSent = false
 
         guard let url = SharedConfig.frameURL else {
             SharedConfig.setStatus("lastError", "服务器地址无效：\(SharedConfig.host):\(SharedConfig.port)")
             return
         }
         let client = WSClient(url: url)
-        client.onState = { [weak self, weak client] ok in
+        client.onState = { [weak self] ok in
             SharedConfig.setStatus("ws", ok)
-            if ok {
-                client?.send(text: "{\"type\":\"hello\",\"h264\":true,\"version\":\"\(Self.appVersion)\"}")
-            } else {
-                self?.awaitingAckAt = 0
-            }
+            if !ok { self?.awaitingAckAt = 0 }
         }
         client.onError = { message in
             SharedConfig.setStatus("lastError", message)
@@ -108,6 +106,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
             return
         }
         guard (obj["type"] as? String) == "config" else { return }
+        if !helloSent {
+            helloSent = true
+            ws?.send(text: "{\"type\":\"hello\",\"h264\":true,\"version\":\"\(Self.appVersion)\"}")
+        }
         if let v = obj["fps"] as? Int { cfgFps = max(1, min(v, 60)) }
         if let v = obj["maxWidth"] as? Int { cfgWidth = max(320, min(v, 720)) }
         if let v = obj["jpegQuality"] as? Double { cfgQuality = min(0.9, max(0.2, v)) }
