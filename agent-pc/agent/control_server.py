@@ -67,7 +67,8 @@ def _handler(state: _State):
         def do_GET(self) -> None:  # noqa: N802
             try:
                 if self.path.startswith("/health"):
-                    ok = bool(getattr(state.link, "connected", lambda: False)())
+                    conn = getattr(state.link, "connected", False)
+                    ok = bool(conn() if callable(conn) else conn)
                     return self._send(200, {"code": 0, "data": {"ok": ok}})
                 if self.path.startswith("/state"):
                     state.reload()
@@ -102,6 +103,12 @@ def _handler(state: _State):
                                 "calib": state.calib.summary(),
                             },
                         })
+                    if path == "/esp32":
+                        try:
+                            st = state.link.status()
+                        except Exception as exc:  # noqa: BLE001
+                            return self._send(500, {"code": 1, "error": str(exc)[:200]})
+                        return self._send(200, {"code": 0, "data": st})
                     if path == "/home":
                         state.link.home()
                         state.acc_x = 0

@@ -67,7 +67,7 @@ if ($Stop) {
 $services = @(
     @{
         name = "orchestrator"; port = 8000; workdir = (Join-Path $root "orchestrator")
-        file = $py; args = @("-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000")
+        file = $py; args = @("-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000")
         url = "http://127.0.0.1:8000/api/v1/health"
     },
     @{

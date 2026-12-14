@@ -31,6 +31,18 @@ class FakeSession:
     def ensure_group(self, name):
         return True
 
+    def title_text(self, frame=None):
+        return "固件群 (3)"
+
+    def fresh_frame(self, timeout=2.5):
+        return None
+
+    def read_lines(self, frame=None):
+        return []
+
+    def go_list(self):
+        return True
+
     def send_answer(self, answer, group, quote_line=None, style=None):
         if self.fail:
             raise SafetyAbort("boom")
@@ -149,6 +161,17 @@ class FakeQueue:
         self.statuses.append((status, error, reply))
 
 
+class FakeEvents:
+    def __init__(self):
+        self.enqueued = []
+
+    def enqueue(self, group, group_id, sender, text, matched="", dedupe_key="", seen_at=0.0):
+        self.enqueued.append(
+            {"group": group, "sender": sender, "text": text, "matched": matched, "key": dedupe_key}
+        )
+        return {"id": "q_test"}
+
+
 class TestInspectQueue(unittest.TestCase):
     def _pipeline(self, item):
         registry = Registry(strict=True, groups=[GroupSpec(id="g1", name="固件群", triggers=["@胡了"])])
@@ -171,6 +194,24 @@ class TestInspectQueue(unittest.TestCase):
         self.assertTrue(p._process_inspect_item())
         self.assertEqual(s.sent, [])
         self.assertEqual(q.statuses[-1][0], "skipped")
+
+    def test_scan_list_enqueues_mention_once(self):
+        registry = Registry(strict=True, groups=[GroupSpec(id="g1", name="固件群", triggers=["@胡了"])])
+        s = FakeSession()
+        s.scan_list_mentions = lambda names: [
+            {
+                "group": "固件群",
+                "sender": "张三",
+                "preview": "[有人@我] 张三: @胡了 今天项目1",
+                "text": "@胡了 今天项目1",
+            }
+        ]
+        ev = FakeEvents()
+        p = Pipeline(cfg(), s, FakeBrain(), registry=registry, events=ev)
+        self.assertEqual(p._scan_list(), 1)
+        self.assertEqual(ev.enqueued[0]["group"], "固件群")
+        self.assertEqual(ev.enqueued[0]["sender"], "张三")
+        self.assertEqual(p._scan_list(), 0)
 
 
 if __name__ == "__main__":

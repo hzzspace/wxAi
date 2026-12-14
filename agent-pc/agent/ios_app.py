@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 import urllib.request
 from dataclasses import dataclass
@@ -400,6 +401,64 @@ class IosSession:
         self._tap_anchor("chatBack")
         time.sleep(0.7)
         return True
+
+    def go_list(self) -> bool:
+        """回到微信会话列表；成功与否以标题为准。"""
+        if not self._to_conversation_list():
+            return False
+        title = self.title_text() or ""
+        return "微信" in title or "WeChat" in title
+
+    def scan_list_mentions(self, names: list[str]) -> list[dict]:
+        """巡检会话列表：返回带 @ 的群、发送人、预览文本。
+
+        不需要指针锚点（只 OCR），但必须先停在会话列表。
+        """
+        names = [n for n in names if n]
+        if not names:
+            return []
+        if not self.go_list():
+            return []
+        frame = self.fresh_frame()
+        rows = sorted(self._ocr_region(frame, 0.05, 0.92), key=lambda tr: tr[1].y)
+        found: list[dict] = []
+        for name in names:
+            for text, rect in rows:
+                t = text.strip()
+                if name not in t or len(t) > 32:
+                    continue
+                below = [
+                    tt.strip()
+                    for tt, rr in rows
+                    if 0 <= rr.y - (rect.y + rect.h) <= 80 and tt.strip()
+                ]
+                preview = " ".join(below[:3])
+                if "@" not in preview and "＠" not in preview and "有人@" not in preview:
+                    continue
+                body = re.sub(r"^[\[\(【]?\s*有人@我\s*[\]\)】]?", "", preview).strip()
+                sender = ""
+                m = re.match(r"^([^:：]{1,24})[:：]\s*(.*)$", body)
+                if m:
+                    sender = m.group(1).strip()
+                    body = m.group(2).strip()
+                found.append(
+                    {
+                        "group": name,
+                        "sender": sender,
+                        "preview": preview,
+                        "text": body or preview,
+                        "rect": rect,
+                    }
+                )
+                break
+        seen: set[str] = set()
+        out: list[dict] = []
+        for item in found:
+            if item["group"] in seen:
+                continue
+            seen.add(item["group"])
+            out.append(item)
+        return out
 
     def navigate_to_mention(self, names: list[str]) -> str | None:
         """在会话列表里扫描带 @ 的群，优先进入。返回进入的群名。"""

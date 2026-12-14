@@ -101,6 +101,7 @@ class Pipeline:
         self._last_queue_poll = 0.0
         self._last_mention = 0.0
         self._last_rotate = 0.0
+        self._list_seen: dict[str, float] = {}
         try:
             from .inspector import QueueClient
 
@@ -337,6 +338,55 @@ class Pipeline:
         return {"ok": True, "decision": "answer", "quick": True, "answer": answer, "sent": sent, "traceId": trace_id}
 
     # ------------------------------------------------------------------ 循环
+    def _scan_list(self) -> int:
+        """巡检会话列表，把 [有人@我]+触发词 的群写入巡检队列。"""
+        scan = getattr(self.session, "scan_list_mentions", None)
+        if scan is None:
+            return 0
+        names = [g.name for g in self.registry.enabled]
+        try:
+            items = scan(names)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("会话列表巡检失败：%s", exc)
+            return 0
+        now = time.time()
+        queued = 0
+        for it in items:
+            spec = self.registry.resolve_group(it.get("group", ""))
+            if spec is None:
+                continue
+            preview = str(it.get("preview") or "")
+            body = str(it.get("text") or preview)
+            matched = ""
+            for trig in spec.triggers:
+                if trig and (trig in preview or trig in body or trig.replace("@", "＠") in preview):
+                    matched = trig
+                    break
+            # 预览被截断时可能看不到触发词；只要有 [有人@我] 仍入队，进群后再核对
+            if spec.require_at and not matched and "有人@我" not in preview:
+                continue
+            key = hashlib.sha1(
+                f"{spec.id}|{it.get('sender')}".encode("utf-8")
+            ).hexdigest()[:16]
+            if now - self._list_seen.get(key, 0.0) < 300:
+                continue
+            self._list_seen[key] = now
+            if self.events:
+                self.events.enqueue(
+                    spec.name,
+                    spec.id,
+                    str(it.get("sender") or ""),
+                    body,
+                    matched,
+                    dedupe_key=key,
+                    seen_at=now,
+                )
+            queued += 1
+        if len(self._list_seen) > 1000:
+            keep = sorted(self._list_seen.items(), key=lambda kv: kv[1])[-500:]
+            self._list_seen = dict(keep)
+        return queued
+
     def _try_mention_entry(self) -> bool:
         """列表页 @ 优先：扫描所有启用群，发现 @ 就直接进那个群。"""
         nav = getattr(self.session, "navigate_to_mention", None)
@@ -391,39 +441,83 @@ class Pipeline:
 
         try:
             self.queue.set_status(qid, "running")
-            if not self.session.ensure_group(spec.name):
-                self.queue.set_status(qid, "skipped", error="未找到目标群")
-                return True
+            title = self.session.title_text() or ""
+            if not (spec.name in title or title in spec.name):
+                if not self.session.ensure_group(spec.name):
+                    self.queue.set_status(qid, "pending", error="未进入目标群（等待校准或手动打开）")
+                    return True
+
+            frame = self.session.fresh_frame()
+            lines = self.session.read_lines(frame)
+            triggers = [t for t in spec.triggers if t]
+            sender = str(item.get("sender") or "").strip()
+            line = None
+            for cand in reversed(lines):
+                if getattr(cand, "is_self", False):
+                    continue
+                if triggers and not any(
+                    t in cand.text or t.replace("@", "＠") in cand.text for t in triggers
+                ):
+                    continue
+                cs = (getattr(cand, "sender", "") or "").strip()
+                if sender and cs and sender[:4] not in cs and cs not in sender:
+                    continue
+                line = cand
+                break
+
+            question = ""
+            if line is not None:
+                question = line.text
+                sender = (getattr(line, "sender", "") or sender).strip()
+            if not question:
+                question = str(item.get("text") or "")
+            for t in triggers:
+                question = question.replace(t, " ").replace(t.replace("@", "＠"), " ")
+            question = question.strip(" :：@＠\t\n")
+
             text = str(item.get("reply") or "").strip()
             if not text:
+                if not question:
+                    self.queue.set_status(qid, "skipped", error="无法读取问题")
+                    return True
                 answer = self.brain.ask(
-                    str(item.get("text") or ""),
+                    question,
                     f"inspect:{qid}",
                     group=spec.name,
                     account=self.cfg.account_name,
                 )
                 if answer.get("decision") != "answer":
                     self.queue.set_status(qid, "skipped", error=str(answer.get("decision") or "abstain"))
+                    try:
+                        self.session.go_list()
+                    except Exception:  # noqa: BLE001
+                        pass
                     return True
                 text = str(answer.get("text") or "").strip()
             if not text:
                 self.queue.set_status(qid, "skipped", error="无可用回复")
                 return True
 
-            sender = str(item.get("sender") or "").strip()
+            if line is None and sender:
+                class _Line:
+                    pass
 
-            class _Line:
-                pass
+                line = _Line()
+                line.sender = sender
 
-            line = _Line()
-            line.sender = sender
             answer = {"decision": "answer", "text": text, "tier": "INSPECT", "citations": []}
-            sent = self.session.send_answer(answer, spec.name, quote_line=line, style="at")
+            sent = self.session.send_answer(
+                answer, spec.name, quote_line=line, style=spec.reply_style or "at"
+            )
             actual = str((sent or {}).get("text") or text)
             self.queue.set_status(qid, "done", reply=actual)
             self.stats.answered += 1
-            self._current_group_id = spec.id
+            self._current_group_id = ""
             self._current_since = time.time()
+            try:
+                self.session.go_list()
+            except Exception:  # noqa: BLE001
+                pass
             log.info("巡检队列完成：%s ← %s", group, str(item.get("text") or "")[:40])
             return True
         except Exception as exc:  # noqa: BLE001
@@ -433,6 +527,10 @@ class Pipeline:
                 pass
             log.warning("巡检队列失败：%s", exc)
             return True
+
+    @staticmethod
+    def _is_list_title(title: str) -> bool:
+        return "微信" in title or "WeChat" in title
 
     def _rotate_group(self) -> bool:
         """切换到下一个白名单群（多群自动巡检）；只有一个群时用于回到该群。"""
@@ -492,6 +590,23 @@ class Pipeline:
         frame = self.session.frame()
 
         title = self.session.title_text(frame)
+        if getattr(self.cfg, "patrol_mode", True):
+            if not self._is_list_title(title):
+                # 用户手动打开了某个群：如果正好是队列里的目标，先处理队列
+                if self._process_inspect_item():
+                    return True
+                try:
+                    self.session.go_list()
+                except Exception:  # noqa: BLE001
+                    pass
+                frame = self.session.fresh_frame()
+                title = self.session.title_text(frame)
+            if self._is_list_title(title):
+                self._scan_list()
+                if self._process_inspect_item():
+                    return True
+                self.stats.skipped += 1
+                return False
         spec = self.registry.resolve_group(title)
         if spec is None:
             now = time.time()

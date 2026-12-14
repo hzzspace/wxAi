@@ -52,9 +52,14 @@ def build_real(cfg: AgentConfig):
 
     link = Esp32Link(cfg)
     if getattr(cfg, "esp32_transport", "wifi") == "serial":
+        import os
+
         from .serial_link import SerialLink
 
-        link = SerialLink(cfg)
+        # dry-run 默认不碰串口；但指针校准/自动进群需要真实点击。
+        # WXAI_SERIAL_IN_DRY=1 时只打开串口执行点按，仍然不发送任何消息。
+        force_serial = os.environ.get("WXAI_SERIAL_IN_DRY", "0") == "1"
+        link = SerialLink(cfg, dry_run=False if (cfg.dry_run and force_serial) else None)
     if not link.connect() and not cfg.dry_run:
         # 文本回复走 iPhone 键盘扩展，不再依赖 ESP32 回车；ESP32 仅用于点按类操作。
         log.warning("ESP32 不可达：文本回复仍可经键盘扩展发送；点按类操作需 ESP32 在线")
@@ -233,7 +238,13 @@ def cmd_run(cfg: AgentConfig, once: bool) -> int:
         raise SafetyAbort("Brain 未就绪，拒绝进入可发送状态")
     groups = pipeline.registry.enabled
     if groups:
-        if cfg.dry_run:
+        if getattr(cfg, "patrol_mode", True):
+            try:
+                ok = pipeline.session.go_list()
+            except Exception:  # noqa: BLE001
+                ok = False
+            log.info("巡检模式：停留在微信会话列表（%s）", "OK" if ok else "请手动切到微信消息列表")
+        elif cfg.dry_run:
             log.info("dry-run：iPhone 会话只记录不发送；请保持 iPhone 停在「%s」", groups[0].name)
         else:
             ok = pipeline.session.ensure_group(groups[0].name)

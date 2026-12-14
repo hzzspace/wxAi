@@ -61,6 +61,8 @@ class AgentConfig:
         default_factory=lambda: [k for k in _env("WXAI_TRIGGER_KEYWORDS", "客服,人工,怎么,报错,退款").split(",") if k]
     )
     groups_file: str = field(default_factory=lambda: _env("WXAI_GROUPS_FILE", "groups.json"))
+    # 巡检模式：长期停在微信会话列表，发现 [有人@我]+触发词 才入队进群
+    patrol_mode: bool = _env("WXAI_PATROL", "1") != "0"
     config_file: str = field(default_factory=lambda: _env("WXAI_CONFIG", "config.json"))
     per_minute: int = int(_env("WXAI_RATE_PER_MINUTE", "6"))
     per_group_seconds: int = int(_env("WXAI_GROUP_INTERVAL_SEC", "20"))
