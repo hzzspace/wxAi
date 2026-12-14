@@ -384,7 +384,7 @@ struct DashboardView: View {
     private func presetButton(_ title: String, fps: Int, width: Int, quality: Double) -> some View {
         let active = (ios?.applied?.fps ?? 0) == fps && (ios?.applied?.maxWidth ?? 0) == width
         return Button {
-            model.applyFrameConfig(FrameCfgBody(fps: fps, maxWidth: width, jpegQuality: quality, codec: "jpeg"))
+            model.applyFrameConfig(FrameCfgBody(fps: fps, maxWidth: width, jpegQuality: quality, codec: "auto"))
         } label: {
             Text(title)
                 .font(.system(size: 12, weight: .semibold))

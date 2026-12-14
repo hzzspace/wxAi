@@ -304,13 +304,15 @@ def _push_preview(slot: dict[str, Any], item: Any, kind: str = "video", key: boo
 # 画面自动码率：延迟高就降档，稳定就升档
 # ----------------------------------------------------------------------------
 
-DEFAULT_FRAME_CFG = {"fps": 20, "maxWidth": 480, "jpegQuality": 0.45, "codec": "auto", "bitrate": 0}
+DEFAULT_FRAME_CFG = {"fps": 30, "maxWidth": 720, "jpegQuality": 0.45, "codec": "auto", "bitrate": 0}
 
-# level 0 = 用户目标；越大越省带宽。最低 440p：再低会牺牲文字可读性/OCR。
+# level 0 = 用户目标；越大越省带宽。最高 720p30 / 4M，最差 440p15。
 ADAPT_LEVELS = [
     (1.00, 1.00, 1.00),
-    (0.90, 0.96, 0.93),
-    (0.80, 0.92, 0.88),
+    (0.90, 0.92, 0.90),
+    (0.80, 0.84, 0.80),
+    (0.65, 0.72, 0.70),
+    (0.50, 0.62, 0.60),
 ]
 ADAPT_HIGH_MS = 600.0
 ADAPT_LOW_MS = 250.0
@@ -336,8 +338,8 @@ def _effective_config(slot: dict[str, Any]) -> dict[str, Any]:
     target.update(slot.get("config") or {})
     level = max(0, min(int(slot.get("adaptLevel") or 0), len(ADAPT_LEVELS) - 1))
     if not _ext_is_new(slot):
-        # 旧版没有 epoch 时间戳，服务端测不到积压；保守压在 L1，别升到 600p
-        level = max(level, 1)
+        # 旧版没有 epoch 时间戳，服务端测不到积压；保守压在 L2 / 2M
+        level = max(level, 2)
     f, w, q = ADAPT_LEVELS[level]
     caps = slot.get("caps") or {}
     codec = str(target.get("codec") or "auto").lower()
@@ -347,12 +349,14 @@ def _effective_config(slot: dict[str, Any]) -> dict[str, Any]:
         codec = "jpeg"
     fps = max(ADAPT_MIN_FPS, min(60, round(int(target.get("fps") or 20) * f)))
     max_width = max(ADAPT_MIN_WIDTH, min(720, round(int(target.get("maxWidth") or 480) * w / 10) * 10))
-    # H.264 码率按实际分辨率/帧率自动算；用户选的高码率也要压到链路能承受的上限。
+    # H.264 码率按实际分辨率/帧率自动算；高质量上限 4 Mbps（720p30 足够）
     est_height = max_width * 2.16
-    auto_bitrate = int(max_width * est_height * fps * 0.12)
+    auto_bitrate = int(max_width * est_height * fps * 0.14)
     target_bitrate = int(target.get("bitrate") or 0)
     bitrate = target_bitrate if target_bitrate > 0 else auto_bitrate
-    bitrate = max(1_000_000, min(bitrate, 2_500_000 if codec == "h264" else 4_000_000))
+    bitrate = max(1_000_000, min(bitrate, 4_000_000 if codec == "h264" else 5_000_000))
+    if not _ext_is_new(slot):
+        bitrate = min(bitrate, 2_000_000)
     return {
         "fps": fps,
         "maxWidth": max_width,
@@ -1271,7 +1275,7 @@ def hdmi_start(body: HdmiStartBody):
         source=int(source) if str(source).isdigit() else source,
         device=body.device or HDMI_DEVICE,
         fps=body.fps or float(os.environ.get("WXAI_HDMI_FPS", "30")),
-        quality=body.quality or int(os.environ.get("WXAI_HDMI_QUALITY", "80")),
+        quality=body.quality or int(os.environ.get("WXAI_HDMI_QUALITY", "88")),
         max_side=body.max_side or int(os.environ.get("WXAI_HDMI_MAX_SIDE", "1600")),
         on_frame=_hdmi_on_frame,
     )

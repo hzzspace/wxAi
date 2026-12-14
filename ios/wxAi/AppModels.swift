@@ -311,15 +311,15 @@ final class AppModel: ObservableObject {
     }
 
     func setLowLatency() {
-        applyFrameConfig(FrameCfgBody(fps: 15, maxWidth: 400, jpegQuality: 0.35, codec: "jpeg"))
+        applyFrameConfig(FrameCfgBody(fps: 15, maxWidth: 400, jpegQuality: 0.35, codec: "auto"))
     }
 
     func setBalanced() {
-        applyFrameConfig(FrameCfgBody(fps: 20, maxWidth: 480, jpegQuality: 0.45, codec: "jpeg"))
+        applyFrameConfig(FrameCfgBody(fps: 20, maxWidth: 480, jpegQuality: 0.45, codec: "auto"))
     }
 
     func setSharp() {
-        applyFrameConfig(FrameCfgBody(fps: 30, maxWidth: 600, jpegQuality: 0.55, codec: "jpeg"))
+        applyFrameConfig(FrameCfgBody(fps: 30, maxWidth: 600, jpegQuality: 0.55, codec: "auto"))
     }
 
     func scanExtensions() {

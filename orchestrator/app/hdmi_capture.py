@@ -122,6 +122,15 @@ class HdmiCapture:
                 cap, frame = _open_capture(cv2, cand)
                 if cap is None:
                     continue
+                # USB 2.0 采集卡在 YUY2 下通常只能 1080p5；先请求 MJPG 才能 1080p30/60
+                try:
+                    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                except Exception:  # noqa: BLE001
+                    pass
                 cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
                 cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
                 cap.set(cv2.CAP_PROP_FPS, self.fps)
@@ -226,7 +235,7 @@ def from_env(on_frame: Callable[[bytes, dict], None]) -> HdmiCapture:
         source=os.environ.get("WXAI_HDMI_SOURCE", "auto"),
         device=os.environ.get("WXAI_HDMI_DEVICE", "iphone12"),
         fps=float(os.environ.get("WXAI_HDMI_FPS", "30")),
-        quality=int(os.environ.get("WXAI_HDMI_QUALITY", "80")),
+        quality=int(os.environ.get("WXAI_HDMI_QUALITY", "88")),
         max_side=int(os.environ.get("WXAI_HDMI_MAX_SIDE", "1600")),
         on_frame=on_frame,
     )

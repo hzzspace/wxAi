@@ -87,7 +87,7 @@ export default function DeviceDetail() {
   const [tabKey, setTabKey] = useState('roi');
   const [hdmi, setHdmi] = useState<any>(null);
   const [hdmiScan, setHdmiScan] = useState<any[]>([]);
-  const [frameCfg, setFrameCfg] = useState<{ fps: number; maxWidth: number; jpegQuality: number; codec: string; bitrate?: number }>({ fps: 20, maxWidth: 480, jpegQuality: 0.45, codec: 'auto', bitrate: 0 });
+  const [frameCfg, setFrameCfg] = useState<{ fps: number; maxWidth: number; jpegQuality: number; codec: string; bitrate?: number }>({ fps: 30, maxWidth: 600, jpegQuality: 0.45, codec: 'auto', bitrate: 0 });
   const frameUrlRef = useRef('');
 
   const loadStatus = () =>
@@ -415,9 +415,9 @@ export default function DeviceDetail() {
           onChange={(v) => setFrameCfg((c) => ({ ...c, bitrate: v }))}
           options={[
             { value: 0, label: '码率 自动' },
-            { value: 1500000, label: '1.5 Mbps' },
-            { value: 2000000, label: '2 Mbps' },
-            { value: 2500000, label: '2.5 Mbps 上限' },
+            { value: 2000000, label: '2 Mbps 省流' },
+            { value: 3000000, label: '3 Mbps 高清' },
+            { value: 4000000, label: '4 Mbps 最高' },
           ]}
         />
         <InputNumber
@@ -433,7 +433,7 @@ export default function DeviceDetail() {
         <Button
           size="small"
           onClick={async () => {
-            const preset = { fps: 15, maxWidth: 400, jpegQuality: 0.35, codec: 'jpeg' };
+            const preset = { fps: 15, maxWidth: 400, jpegQuality: 0.35, codec: 'auto' };
             setFrameCfg(preset);
             await fetch(`${API}/ios/${id}/config`, {
               method: 'POST',
