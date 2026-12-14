@@ -86,6 +86,7 @@ export default function DeviceDetail() {
   const [latency, setLatency] = useState<number | null>(null);
   const [tabKey, setTabKey] = useState('roi');
   const [hdmi, setHdmi] = useState<any>(null);
+  const [win, setWin] = useState<any>(null);
   const [hdmiScan, setHdmiScan] = useState<any[]>([]);
   const [frameCfg, setFrameCfg] = useState<{ fps: number; maxWidth: number; jpegQuality: number; codec: string; bitrate?: number }>({ fps: 30, maxWidth: 600, jpegQuality: 0.45, codec: 'auto', bitrate: 0 });
   const frameUrlRef = useRef('');
@@ -98,6 +99,32 @@ export default function DeviceDetail() {
     }).catch(() => undefined);
   const loadHdmi = () =>
     fetch(`${API}/hdmi/status`).then((r) => r.json()).then((j) => setHdmi(j.data)).catch(() => undefined);
+  const loadWindow = () =>
+    fetch(`${API}/window/status`).then((r) => r.json()).then((j) => setWin(j.data)).catch(() => undefined);
+  const startWindow = async () => {
+    try {
+      const r = await fetch(`${API}/window/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'Mirrorfox', fps: 60, quality: 90 }),
+      });
+      const j = await r.json();
+      setWin(j.data);
+      if (j.code === 0) message.success('已接管 Mirrorfox USB 投屏画面');
+      else message.error(j.data?.error || '未找到 Mirrorfox 窗口');
+    } catch {
+      message.error('接管失败');
+    }
+  };
+  const stopWindow = async () => {
+    try {
+      await fetch(`${API}/window/stop`, { method: 'POST' });
+      message.success('已停止 USB 投屏采集');
+      loadWindow();
+    } catch {
+      message.error('停止失败');
+    }
+  };
   const scanHdmi = async () => {
     try {
       const r = await fetch(`${API}/hdmi/scan`, { method: 'POST' });
@@ -166,10 +193,12 @@ export default function DeviceDetail() {
     loadLogs();
     loadFrameCfg();
     loadHdmi();
+    loadWindow();
     const t1 = setInterval(() => {
       loadStatus();
       loadControl();
       loadHdmi();
+      loadWindow();
     }, 2000);
     const t2 = setInterval(loadLogs, 5000);
     return () => {
@@ -317,6 +346,7 @@ export default function DeviceDetail() {
         ['ESP32 ↔ iPhone（BLE HID）', esp32.ble === true, bleText],
         ['iPhone 键盘扩展', (status?.keyboardClients ?? 0) > 0, `${status?.keyboardClients ?? 0} 个`],
         ['iPhone 投屏线（HDMI 采集）', !!hdmi?.running, hdmi?.running ? `${hdmi.source} · ${hdmi.width}×${hdmi.height}` : (hdmi?.error || '未检测到采集卡')],
+        ['USB 投屏（Mirrorfox）', !!(win?.running && !win?.error), win?.running ? (win?.error || `${win.width}×${win.height} · ${Math.round(Number(win.fps) || 0)}fps`) : (win?.error || '未接管')],
       ].map(([label, ok, text]) => (
         <div key={String(label)} style={{ display: 'flex', justifyContent: 'space-between', padding: '6px 0' }}>
           <Space><Dot ok={!!ok} warn={label === 'ESP32 ↔ iPhone（BLE HID）' && esp32.ble == null} /> {label as string}</Space>
@@ -366,6 +396,14 @@ export default function DeviceDetail() {
         {hdmiScan.length > 0 && (
           <Tag color="green">采集卡 #{hdmiScan[0].index} · {hdmiScan[0].width}×{hdmiScan[0].height}</Tag>
         )}
+      </Space>
+      <Space wrap style={{ marginTop: 8 }}>
+        {win?.running ? (
+          <Button size="small" danger onClick={stopWindow}>停止 USB 投屏</Button>
+        ) : (
+          <Button size="small" type="primary" onClick={startWindow}>接管 USB 投屏（Mirrorfox）</Button>
+        )}
+        <span className="text-sub" style={{ fontSize: 11 }}>USB 直连画面，不经过 WiFi / ReplayKit</span>
       </Space>
       <Divider style={{ margin: '8px 0' }} />
       <Space wrap size={8}>
@@ -457,6 +495,11 @@ export default function DeviceDetail() {
           <> · 排队 {status.adaptive.queueDelayMs}ms</>
         )}
       </div>
+      {status?.src === 'usb' && (
+        <div className="text-sub" style={{ fontSize: 11, marginTop: 4, color: '#00b42a' }}>
+          当前画面来自 USB 直连（Mirrorfox），编码参数只影响 WiFi 备用广播。
+        </div>
+      )}
     </Card>
   );
 

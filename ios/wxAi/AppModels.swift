@@ -191,18 +191,28 @@ final class AppModel: ObservableObject {
         return (ios.frameConnected ?? false) && (ios.age ?? 999) < 10
     }
 
-    /// 综合判断：扩展在推流 + WS 已连 + 最近有帧
+    /// 综合判断：USB 直连画面优先；否则看扩展推流 / PC 收帧
     var streaming: Bool {
+        if usbStreaming { return true }
         if ext.available && ext.active {
             return ext.ws && (ext.frameAge ?? 999) < 5
         }
         return live
     }
 
+    var usbStreaming: Bool {
+        (ios?.src == "usb") && (ios?.frameConnected ?? false) && (ios?.age ?? 999) < 3
+    }
+
+    var isUSB: Bool { ios?.src == "usb" }
+
     /// 排队延迟：相对「链路最佳状态」多出来的等待，0 = 实时；比原始 transit 更好懂
     var latencyMs: Int? { ios?.queueDelayMs ?? ios?.adaptive?.queueDelayMs }
 
     var qualityText: String {
+        if isUSB, let w = ios?.width, let h = ios?.height, w > 0, h > 0 {
+            return "\(w)×\(h)"
+        }
         let w = ios?.applied?.maxWidth ?? ios?.width ?? 0
         let f = ios?.applied?.fps ?? 0
         guard w > 0 else { return "—" }
@@ -210,6 +220,7 @@ final class AppModel: ObservableObject {
     }
 
     var trafficText: String {
+        if isUSB { return "USB 直连" }
         guard let kb = ios?.jpegBytes, kb > 0, let fps = ios?.applied?.fps, fps > 0 else { return "—" }
         let mbit = Double(kb) / 1024.0 * 8.0 * Double(fps)
         return String(format: "%.1f Mbps", mbit)
@@ -224,6 +235,10 @@ final class AppModel: ObservableObject {
     }
 
     func start() {
+        // USB 直连方案已废弃（无 SIM 无法开热点）；键盘仍走 WiFi，自动纠正旧地址
+        if SharedConfig.host.hasPrefix("172.20.10.") {
+            SharedConfig.defaults.set(SharedConfig.defaultHost, forKey: "host")
+        }
         scanExtensions()
         refreshExt()
         refresh()

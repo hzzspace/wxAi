@@ -640,6 +640,7 @@ async def lifespan(app: FastAPI):
     # 不再生成任何模拟日志：日志只来自真实 agent 事件 / 人工操作
     task = asyncio.create_task(_esp32_loop())
     adaptive = asyncio.create_task(_adaptive_loop())
+    window_task = asyncio.create_task(_window_auto())
     asyncio.create_task(asyncio.to_thread(_hdmi_auto_start))
     disco = await disc.start(int(os.environ.get("WXAI_API_PORT", "8000")))
     try:
@@ -647,6 +648,12 @@ async def lifespan(app: FastAPI):
     finally:
         task.cancel()
         adaptive.cancel()
+        window_task.cancel()
+        if WINDOW is not None:
+            try:
+                WINDOW.stop()
+            except Exception:  # noqa: BLE001
+                pass
         if disco is not None:
             disco.close()
         if HDMI is not None:
@@ -658,7 +665,7 @@ async def lifespan(app: FastAPI):
 
 def _hdmi_auto_start() -> None:
     global HDMI
-    if os.environ.get("WXAI_HDMI_AUTO", "1") == "0":
+    if os.environ.get("WXAI_HDMI_AUTO", "0") == "0":
         return
     try:
         from .hdmi_capture import from_env
@@ -681,6 +688,23 @@ async def _esp32_loop() -> None:
         except Exception:  # noqa: BLE001
             ESP32_STATE.update({"connected": False, "ble": None, "reason": "probe_error"})
         await asyncio.sleep(3)
+
+
+async def _window_auto() -> None:
+    """检测到 Mirrorfox 窗口就自动接管 USB 投屏画面。"""
+    if os.environ.get("WXAI_WINDOW_AUTO", "1") == "0":
+        return
+    while True:
+        try:
+            if WINDOW is None or not WINDOW.running:
+                from .window_capture import WindowCapture
+
+                probe = WindowCapture(on_frame=_hdmi_on_frame)
+                if probe._find():
+                    await asyncio.to_thread(_window_start, WindowStartBody())
+        except Exception:  # noqa: BLE001
+            pass
+        await asyncio.sleep(2.0)
 
 
 app = FastAPI(title="wxAi Orchestrator", version="0.1.0", lifespan=lifespan)
@@ -1258,6 +1282,66 @@ class HdmiStartBody(BaseModel):
     fps: float = 0
     quality: int = 0
     max_side: int = 0
+
+
+# Mirrorfox（USB 投屏）窗口采集：不依赖局域网/WiFi
+WINDOW = None
+
+
+class WindowStartBody(BaseModel):
+    title: str = "Mirrorfox"
+    device: str = ""
+    fps: float = 60
+    quality: int = 90
+    max_side: int = 1600
+
+
+def _window_start(body: WindowStartBody) -> dict:
+    global WINDOW
+    if WINDOW is not None and WINDOW.running:
+        return {"code": 0, "data": WINDOW.status()}
+    if HDMI is not None and HDMI.running:
+        try:
+            HDMI.stop()
+        except Exception:  # noqa: BLE001
+            pass
+    from .window_capture import WindowCapture
+
+    device = body.device or HDMI_DEVICE
+    cap = WindowCapture(
+        title=body.title or "Mirrorfox",
+        device=device,
+        fps=body.fps or 60,
+        quality=body.quality or 90,
+        max_side=body.max_side or 1600,
+        on_frame=_hdmi_on_frame,
+    )
+    ok = cap.start()
+    if ok:
+        WINDOW = cap
+        make_log("INFO", "画面", f"[{device}] 已接管 USB 投屏窗口「{cap.title}」{int(cap.fps)}fps", device=device)
+    return {"code": 0 if ok else 1, "data": cap.status()}
+
+
+@app.post("/api/v1/window/start")
+def window_start(body: WindowStartBody):
+    return _window_start(body)
+
+
+@app.post("/api/v1/window/stop")
+def window_stop():
+    global WINDOW
+    if WINDOW is not None:
+        WINDOW.stop()
+        WINDOW = None
+    return {"code": 0, "data": {"running": False}}
+
+
+@app.get("/api/v1/window/status")
+def window_status():
+    if WINDOW is None:
+        return {"code": 0, "data": {"running": False, "title": "Mirrorfox"}}
+    return {"code": 0, "data": WINDOW.status()}
 
 
 @app.get("/api/v1/hdmi/status")

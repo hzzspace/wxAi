@@ -74,14 +74,14 @@ struct SettingsView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             Divider().opacity(0.35)
-            Text("USB 直连：Lightning 线连 PC + 打开“个人热点”，PC 地址通常是 172.20.10.2；画面走 USB，不走 WiFi。")
+            Text("画面推荐用电脑上的 Mirrorfox USB 投屏；键盘扩展仍走 WiFi 连接这台 PC。没有 SIM 卡时不要用个人热点。")
                 .font(.system(size: 11))
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            ActionButton(title: "USB 直连（172.20.10.2）", icon: "link", tint: Brand.purple, filled: false) {
-                host = "172.20.10.2"
+            ActionButton(title: "重置为 WiFi 主机 \(SharedConfig.defaultHost)", icon: "wifi", tint: Brand.primary, filled: false) {
+                host = SharedConfig.defaultHost
                 port = 8000
-                message = "已切到 USB 直连：172.20.10.2:8000，正在验证…"
+                message = "已切回 WiFi 主机：\(host):\(port)，正在验证…"
                 model.ping()
             }
         }

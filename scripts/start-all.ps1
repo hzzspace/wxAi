@@ -33,13 +33,13 @@ $env:WXAI_FRESHNESS_MINUTES = "1440"
 # 生产/自建知识库：不加载内置 Zoho 样例，只用自己的上传文档
 $env:WXAI_KB_SAMPLES = "0"
 # Zoho 官方文档：启动后自动增量同步（关闭设为 0）
-$env:WXAI_WEB_AUTOSYNC = "1"
+$env:WXAI_WEB_AUTOSYNC = "0"
 $env:WXAI_WEB_INTERVAL_HOURS = "24"
 $env:WXAI_WEB_PRODUCTS = "desk,crm"
 $env:WXAI_WEB_LOCALE = "en"
 $env:WXAI_WEB_LIMIT = "300"
 # HDMI/UVC 采集：插上 USB HDMI 采集卡后自动作为 iPhone 画面源
-$env:WXAI_HDMI_AUTO = "1"
+$env:WXAI_HDMI_AUTO = "0"
 $env:WXAI_HDMI_DEVICE = "iphone12"
 
 function Test-Port([int]$port) {

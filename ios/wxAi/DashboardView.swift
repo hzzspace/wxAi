@@ -16,7 +16,7 @@ struct DashboardView: View {
                     subtitle: "手机只发画面 + 写键盘 · OCR 与 AI 在 PC · 不录像",
                     trailing: AnyView(
                         Pill(
-                            text: model.streaming ? "推流中" : "未推流",
+                            text: model.usbStreaming ? "USB 投屏" : (model.streaming ? "推流中" : "未推流"),
                             color: model.streaming ? Brand.success : .secondary,
                             icon: model.streaming ? "dot.radiowaves.left.and.right" : "pause.fill"
                         )
@@ -25,6 +25,7 @@ struct DashboardView: View {
 
                 heroCard
                 metricsGrid
+                usbCard
                 stepsCard
                 queueCard
                 broadcastCard
@@ -42,6 +43,7 @@ struct DashboardView: View {
     // MARK: - 顶部状态
 
     private var stateTitle: String {
+        if model.usbStreaming { return "USB 投屏中" }
         if model.streaming { return "正在推流" }
         if model.pcReachable == true { return "PC 已连接" }
         if model.pcReachable == false { return "连不上 PC" }
@@ -49,11 +51,14 @@ struct DashboardView: View {
     }
 
     private var stateSubtitle: String {
+        if model.usbStreaming {
+            return "电脑上的 Mirrorfox 已通过 USB 接管画面。保持手机解锁，键盘仍走 WiFi。"
+        }
         if model.streaming {
             return "画面正在送往 PC。切回微信、停在会话列表即可自动巡检。"
         }
         if model.pcReachable == true {
-            return "点下方「一键开始广播」，在系统弹窗里选 wxAi Broadcast，再点「开始直播」。"
+            return "在电脑上打开 Mirrorfox 并用 USB 连接；或在下方开启 WiFi 备用广播。"
         }
         if model.pcReachable == false {
             return "手机和 PC 要连同一个 WiFi；在设置里确认 PC IP 是 192.168.1.2，端口 8000。"
@@ -62,6 +67,7 @@ struct DashboardView: View {
     }
 
     private var stateColor: Color {
+        if model.usbStreaming { return Brand.success }
         if model.streaming { return Brand.success }
         if model.pcReachable == false { return Brand.danger }
         return Brand.primary
@@ -167,11 +173,13 @@ struct DashboardView: View {
     }
 
     private var latencyValue: String {
+        if model.usbStreaming { return "USB" }
         guard let ms = model.latencyMs else { return "—" }
         return "\(ms) ms"
     }
 
     private var latencySub: String {
+        if model.usbStreaming { return "直连，无 WiFi 排队" }
         guard let ms = model.latencyMs else {
             return model.streaming ? "等待第一帧" : "未开始"
         }
@@ -188,6 +196,7 @@ struct DashboardView: View {
     }
 
     private var fpsValue: String {
+        if model.usbStreaming { return "60 fps" }
         if model.ext.available && model.ext.active && model.ext.fps > 0 {
             return "\(model.ext.fps) fps"
         }
@@ -196,6 +205,7 @@ struct DashboardView: View {
     }
 
     private var fpsSub: String {
+        if model.usbStreaming { return "Mirrorfox USB 直连" }
         if model.ext.available && model.ext.encodeMs > 0 {
             return "编码 \(model.ext.encodeMs)ms / 帧"
         }
@@ -203,6 +213,7 @@ struct DashboardView: View {
     }
 
     private var codecSub: String {
+        if model.usbStreaming { return "USB 直投" }
         let codec = (ios?.applied?.codec ?? model.ext.codec).uppercased()
         if let level = ios?.adaptive?.level, level > 0 {
             return "\(codec) · 自动降档 L\(level)"
@@ -217,6 +228,26 @@ struct DashboardView: View {
 
     // MARK: - 四步链路
 
+    private var usbCard: some View {
+        Card("USB 投屏（推荐）") {
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(model.usbStreaming ? Brand.success : Color(.systemGray4))
+                    .frame(width: 8, height: 8)
+                Text(model.usbStreaming
+                     ? "已接管：\(ios?.width ?? 0)×\(ios?.height ?? 0) · 60fps"
+                     : "等待电脑接管")
+                    .font(.system(size: 13, weight: .medium))
+                Spacer()
+                Pill(text: "USB", color: model.usbStreaming ? Brand.success : .secondary, icon: "link")
+            }
+            Text("电脑上打开 Mirrorfox → USB 连接 iPhone；手机保持解锁。画面走数据线，不经过 WiFi；键盘仍走 WiFi \(SharedConfig.host):\(SharedConfig.port)。")
+                .font(.system(size: 12))
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
     private var stepsCard: some View {
         Card("链路自检") {
             StepRow(
@@ -230,7 +261,7 @@ struct DashboardView: View {
             StepRow(
                 index: 2,
                 ok: model.streaming,
-                title: "屏幕广播",
+                title: "画面",
                 detail: broadcastDetail
             )
             StepRow(
@@ -266,10 +297,11 @@ struct DashboardView: View {
     }
 
     private var broadcastDetail: String {
+        if model.usbStreaming { return "USB 直投（Mirrorfox）已接管" }
         if model.streaming { return model.ext.available && model.ext.ws ? "wxAi Broadcast 推流中" : "PC 正在收帧" }
         if model.ext.available && model.ext.active && !model.ext.ws { return "广播已开，但连不上 PC" }
         if !model.appGroupOK { return "未推流（App Group 不可用，只能看 PC 端）" }
-        return "未开始 → 点下方「一键开始广播」"
+        return "未开始：用 USB 投屏，或开启下方 WiFi 备用广播"
     }
 
     // MARK: - 广播操作
@@ -322,12 +354,12 @@ struct DashboardView: View {
     }
 
     private var broadcastCard: some View {
-        Card("屏幕广播") {
-            Text(model.streaming
-                 ? "广播已开启。现在切回微信，停在「消息列表」即可自动巡检 @。"
-                 : "① 点「一键开始广播」 ② 系统弹窗选 wxAi Broadcast ③ 点「开始直播」。")
+        Card("WiFi 备用广播（USB 正常时不要开）") {
+            Text(model.usbStreaming
+                 ? "USB 投屏已接管画面；现在不要开广播，否则会抢占/覆盖 USB 画面。"
+                 : "没有 USB 投屏时再用：① 点「开启 WiFi 广播」 ② 系统弹窗选 wxAi Broadcast ③ 点「开始直播」。")
                 .font(.system(size: 13))
-                .foregroundColor(.secondary)
+                .foregroundColor(model.usbStreaming ? Brand.warning : .secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
             HStack(spacing: 16) {
@@ -339,7 +371,7 @@ struct DashboardView: View {
                         .frame(width: 84, height: 84)
                 }
                 VStack(spacing: 10) {
-                    ActionButton(title: "一键开始广播",
+                    ActionButton(title: "开启 WiFi 广播",
                                  icon: "dot.radiowaves.left.and.right",
                                  tint: Brand.primary) {
                         trigger.fire()
@@ -401,30 +433,32 @@ struct DashboardView: View {
 
     private var warnings: [String] {
         var out: [String] = []
-        if !model.appGroupOK {
-            out.append("App Group 不可用：手机上看不到扩展内部帧率，只能以 PC 端「推流」为准；推流正常时可以忽略这条。")
-        }
-        if !model.broadcastExt {
-            out.append("没有找到广播扩展，无法推流。用 Sideloadly / 带扩展签名的 SideStore 重装这个包。")
+        if !model.isUSB {
+            if !model.appGroupOK {
+                out.append("App Group 不可用：手机上看不到扩展内部帧率，只能以 PC 端「推流」为准；推流正常时可以忽略这条。")
+            }
+            if !model.broadcastExt {
+                out.append("没有找到广播扩展，无法 WiFi 推流；USB 投屏不需要它。")
+            }
+            if !model.ext.lastError.isEmpty {
+                out.append("广播扩展报错：\(model.ext.lastError)")
+            }
+            if model.ext.available && model.ext.active && !model.ext.ws {
+                out.append("广播在跑但 WebSocket 没连上：检查 PC 的 8000 端口是否被 Windows 防火墙拦住。")
+            }
+            if model.ext.available, model.ext.active, model.ext.frames > 0,
+               let age = model.ext.frameAge, age > 10 {
+                out.append("广播扩展已经 \(Int(age)) 秒没有发帧：可能被系统回收，回到控制中心重新开始广播。")
+            }
+            if ios?.h264Unsupported == true {
+                out.append("当前安装的广播扩展是旧版（只支持 JPEG）。H.264 需要重新构建安装新版扩展。")
+            }
         }
         if !model.keyboardExt {
             out.append("没有找到键盘扩展，微信里无法自动输入。请重装完整包。")
         }
-        if !model.ext.lastError.isEmpty {
-            out.append("广播扩展报错：\(model.ext.lastError)")
-        }
-        if model.ext.available && model.ext.active && !model.ext.ws {
-            out.append("广播在跑但 WebSocket 没连上：检查 PC 的 8000 端口是否被 Windows 防火墙拦住。")
-        }
-        if model.ext.available, model.ext.active, model.ext.frames > 0,
-           let age = model.ext.frameAge, age > 10 {
-            out.append("广播扩展已经 \(Int(age)) 秒没有发帧：可能被系统回收，回到控制中心重新开始广播。")
-        }
         if let ms = model.latencyMs, ms > 800 {
             out.append("延迟 \(ms)ms 仍然偏高：把手机靠近路由器、优先 5GHz；或再点「流畅」。")
-        }
-        if ios?.h264Unsupported == true {
-            out.append("当前安装的广播扩展是旧版（只支持 JPEG）。H.264 需要重新构建安装新版扩展。")
         }
         if model.pcReachable == false {
             out.append("连不上 PC：\(model.pcError ?? "网络不通")。确认同一 WiFi、IP 正确、控制台已启动。")
