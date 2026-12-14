@@ -1579,3 +1579,47 @@ async def ios_pointer(device: str, action: str, request: Request):
         return result
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(503, f"agent 控制口不可用：{exc}") from exc
+
+
+@app.post("/api/v1/ios/{device}/cursor")
+async def ios_pointer_cursor(device: str):
+    """从最新画面里找红色鼠标指针，返回像素坐标；找不到返回 None。"""
+    slot = IOS_DEVICES.get(device)
+    jpeg = (slot or {}).get("jpeg") or IOS_LATEST.get("jpeg")
+    if not jpeg:
+        return {"code": 0, "data": None}
+
+    def detect():
+        import cv2
+        import numpy as np
+
+        img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+        if img is None:
+            return None
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+        mask = cv2.inRange(hsv, (0, 120, 70), (10, 255, 255)) | cv2.inRange(
+            hsv, (170, 120, 70), (180, 255, 255)
+        )
+        n, _labels, stats, cents = cv2.connectedComponentsWithStats(mask, 8)
+        best = None
+        for i in range(1, n):
+            area = int(stats[i, 4])
+            w = int(stats[i, 2])
+            h = int(stats[i, 3])
+            if area < 150 or area > 2500 or w < 10 or h < 10 or w > 60 or h > 60:
+                continue
+            ratio = w / max(1, h)
+            if ratio < 0.55 or ratio > 1.8:
+                continue
+            if best is None or area > best[2]:
+                best = (int(cents[i][0]), int(cents[i][1]), area)
+        if best is None:
+            return None
+        return {"x": best[0], "y": best[1], "area": best[2], "width": img.shape[1], "height": img.shape[0]}
+
+    data = await asyncio.to_thread(detect)
+    if data is not None:
+        slot["cursor"] = data
+    else:
+        data = (slot or {}).get("cursor")
+    return {"code": 0, "data": data}

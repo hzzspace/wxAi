@@ -25,7 +25,9 @@ export default function PointerCalib({ device, frameSrc }: { device: string; fra
   const [py, setPy] = useState(0);
   const [online, setOnline] = useState<boolean | null>(null);
   const [busy, setBusy] = useState(false);
+  const [cursor, setCursor] = useState<{ x: number; y: number; width?: number; height?: number } | null>(null);
   const imgRef = useRef<HTMLImageElement>(null);
+  const holdRef = useRef<number | null>(null);
 
   const load = () =>
     Promise.all([
@@ -38,6 +40,12 @@ export default function PointerCalib({ device, frameSrc }: { device: string; fra
           setDy(j.data?.dy ?? 0);
         })
         .catch(() => setOnline(false)),
+      fetch(`${API}/ios/${device}/cursor`, { method: 'POST' })
+        .then((r) => r.json())
+        .then((j) => {
+          if (j.data) setCursor(j.data);
+        })
+        .catch(() => undefined),
     ]).catch(() => undefined);
 
   useEffect(() => {
@@ -70,7 +78,22 @@ export default function PointerCalib({ device, frameSrc }: { device: string; fra
   const nudge = (sx: number, sy: number) =>
     post('nudge', { dx: sx * step, dy: sy * step }).catch((e) => message.error(String(e.message || e)));
 
-  const home = () => post('home').then(() => message.success('已归位到右上角')).catch((e) => message.error(String(e.message || e)));
+  const stopHold = () => {
+    if (holdRef.current !== null) {
+      window.clearInterval(holdRef.current);
+      holdRef.current = null;
+    }
+  };
+
+  const startHold = (sx: number, sy: number) => {
+    stopHold();
+    nudge(sx, sy);
+    holdRef.current = window.setInterval(() => nudge(sx, sy), 140);
+  };
+
+  useEffect(() => () => stopHold(), []);
+
+  const home = () => post('home').then(() => message.success('已归位（右下角）')).catch((e) => message.error(String(e.message || e)));
 
   const clickTest = () => post('click').catch((e) => message.error(String(e.message || e)));
 
@@ -79,15 +102,36 @@ export default function PointerCalib({ device, frameSrc }: { device: string; fra
       message.warning('先给这个点起个名字');
       return;
     }
-    const next = [...anchors.filter((a) => a.name !== name.trim()), { name: name.trim(), px, py, dx, dy }];
+    let rx = px;
+    let ry = py;
+    if (!rx && !ry) {
+      try {
+        const c = await fetch(`${API}/ios/${device}/cursor`, { method: 'POST' }).then((r) => r.json());
+        if (c.data) {
+          rx = c.data.x;
+          ry = c.data.y;
+          setCursor(c.data);
+        }
+      } catch {
+        rx = cursor?.x || 0;
+        ry = cursor?.y || 0;
+      }
+    }
+    const next = [...anchors.filter((a) => a.name !== name.trim()), { name: name.trim(), px: rx, py: ry, dx, dy }];
     const r = await fetch(`${API}/ios/${device}/calib`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ width: imgRef.current?.naturalWidth || 0, height: imgRef.current?.naturalHeight || 0, anchors: next }),
+      body: JSON.stringify({
+        width: imgRef.current?.naturalWidth || cursor?.width || 0,
+        height: imgRef.current?.naturalHeight || cursor?.height || 0,
+        anchors: next,
+      }),
     });
     if (r.ok) {
       setAnchors(next);
-      message.success(`已记录 ${name}：(${px},${py}) → (${dx},${dy})`);
+      setPx(rx);
+      setPy(ry);
+      message.success(`已记录 ${name}：(${rx},${ry}) → (${dx},${dy})`);
     } else {
       message.error('保存失败');
     }
@@ -143,34 +187,35 @@ export default function PointerCalib({ device, frameSrc }: { device: string; fra
           <Space wrap style={{ marginBottom: 10 }}>
             <Tag color={online ? 'green' : 'red'}>{online ? 'ESP32 控制口在线' : '控制口离线（agent 未运行或非串口）'}</Tag>
             <span className="text-sub">当前计数：({dx}, {dy})</span>
+            <span className="text-sub">指针像素：({cursor?.x ?? '-'}, {cursor?.y ?? '-'})</span>
             <Button size="small" icon={<ReloadOutlined />} onClick={load}>刷新</Button>
           </Space>
           <Space wrap style={{ marginBottom: 12 }}>
-            <Button onClick={home} disabled={busy}>归位（右上角）</Button>
+            <Button onClick={home} disabled={busy}>归位（右下角）</Button>
             <Button onClick={clickTest} disabled={busy}>单击测试</Button>
             <span className="text-sub">步长</span>
             <InputNumber min={1} max={64} value={step} onChange={(v) => setStep(Number(v) || 8)} style={{ width: 70 }} />
           </Space>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 56px)', gap: 8, justifyContent: 'start' }}>
             <span />
-            <Button icon={<ArrowUpOutlined />} onClick={() => nudge(0, -1)} disabled={busy} />
+            <Button icon={<ArrowUpOutlined />} onPointerDown={(e) => { e.preventDefault(); startHold(0, -1); }} onPointerUp={stopHold} onPointerLeave={stopHold} onPointerCancel={stopHold} style={{ touchAction: 'none' }} />
             <span />
-            <Button icon={<ArrowLeftOutlined />} onClick={() => nudge(-1, 0)} disabled={busy} />
+            <Button icon={<ArrowLeftOutlined />} onPointerDown={(e) => { e.preventDefault(); startHold(-1, 0); }} onPointerUp={stopHold} onPointerLeave={stopHold} onPointerCancel={stopHold} style={{ touchAction: 'none' }} />
             <span />
-            <Button icon={<ArrowRightOutlined />} onClick={() => nudge(1, 0)} disabled={busy} />
+            <Button icon={<ArrowRightOutlined />} onPointerDown={(e) => { e.preventDefault(); startHold(1, 0); }} onPointerUp={stopHold} onPointerLeave={stopHold} onPointerCancel={stopHold} style={{ touchAction: 'none' }} />
             <span />
-            <Button icon={<ArrowDownOutlined />} onClick={() => nudge(0, 1)} disabled={busy} />
+            <Button icon={<ArrowDownOutlined />} onPointerDown={(e) => { e.preventDefault(); startHold(0, 1); }} onPointerUp={stopHold} onPointerLeave={stopHold} onPointerCancel={stopHold} style={{ touchAction: 'none' }} />
             <span />
           </div>
           <div className="text-sub" style={{ marginTop: 8 }}>
-            看着 iPhone 屏幕，把指针挪到左侧点选的那个像素上，再点「记录锚点」。
+            按住方向键持续移动；不点预览也可以，记录时会自动识别当前指针像素。
           </div>
         </Card>
 
         <Card size="small" title="记录当前指针位置" style={{ borderRadius: 10, marginBottom: 12 }}>
           <Space wrap>
             <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="名称" style={{ width: 180 }} />
-            <Button type="primary" icon={<SaveOutlined />} onClick={record} disabled={busy || (!px && !py)}>记录锚点</Button>
+            <Button type="primary" icon={<SaveOutlined />} onClick={record} disabled={busy}>记录锚点</Button>
           </Space>
           <div className="text-sub" style={{ marginTop: 8 }}>
             必记：<b>inputClosed</b>（键盘未弹出时输入框）、<b>inputOpen</b>（键盘弹出后输入框）、
