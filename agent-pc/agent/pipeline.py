@@ -231,15 +231,27 @@ class Pipeline:
         if self.events:
             self.events.event("INFO", "触发", f"[{group}] {question[:60]}", trace_id)
 
-        try:
-            answer = self.brain.ask(question, conv_key(group), group=group, account=self.cfg.account_name)
-        except ApiError as exc:
-            self.stats.errors += 1
-            log.error("Brain 调用失败：%s", exc)
-            if self.events:
-                self.events.event("ERROR", "AI", f"Brain 失败：{exc}", trace_id)
-            mark("failed", str(exc))
-            return {"ok": False, "error": str(exc), "traceId": trace_id}
+        ack = self._ack_text()
+        if ack:
+            answer = {
+                "decision": "answer",
+                "text": ack,
+                "tier": "ACK",
+                "citations": [],
+                "issues": [],
+            }
+        else:
+            try:
+                answer = self.brain.ask(
+                    question, conv_key(group), group=group, account=self.cfg.account_name
+                )
+            except ApiError as exc:
+                self.stats.errors += 1
+                log.error("Brain 调用失败：%s", exc)
+                if self.events:
+                    self.events.event("ERROR", "AI", f"Brain 失败：{exc}", trace_id)
+                mark("failed", str(exc))
+                return {"ok": False, "error": str(exc), "traceId": trace_id}
 
         decision = answer.get("decision", "abstain")
         if decision != "answer":
@@ -477,6 +489,8 @@ class Pipeline:
 
             text = str(item.get("reply") or "").strip()
             if not text:
+                text = self._ack_text()
+            if not text:
                 if not question:
                     self.queue.set_status(qid, "skipped", error="无法读取问题")
                     return True
@@ -531,6 +545,14 @@ class Pipeline:
     @staticmethod
     def _is_list_title(title: str) -> bool:
         return "微信" in title or "WeChat" in title
+
+    def _ack_text(self) -> str:
+        tpl = str(getattr(self.cfg, "ack_template", "") or "")
+        if not tpl:
+            return ""
+        return tpl.replace("{time}", time.strftime("%H:%M")).replace(
+            "{datetime}", time.strftime("%Y-%m-%d %H:%M")
+        ).strip()
 
     def _rotate_group(self) -> bool:
         """切换到下一个白名单群（多群自动巡检）；只有一个群时用于回到该群。"""

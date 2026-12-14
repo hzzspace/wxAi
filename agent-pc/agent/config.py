@@ -57,6 +57,8 @@ class AgentConfig:
     chat_ocr_ratio: float = float(_env("WXAI_CHAT_OCR_RATIO", "0.80"))  # 只 OCR 聊天区底部比例
     read_left_ratio: float = float(_env("WXAI_READ_LEFT_RATIO", "0.74"))  # 只 OCR 左侧客户消息比例
     trigger_mode: str = field(default_factory=lambda: _env("WXAI_TRIGGER_MODE", "at"))  # at / at+keyword
+    # 测试/值班模式：所有自动回复固定为「{time} 收到」；设为空字符串则走知识库
+    ack_template: str = field(default_factory=lambda: _env("WXAI_ACK_TEMPLATE", "{time} 收到"))
     trigger_keywords: list[str] = field(
         default_factory=lambda: [k for k in _env("WXAI_TRIGGER_KEYWORDS", "客服,人工,怎么,报错,退款").split(",") if k]
     )

@@ -51,7 +51,7 @@ class FakeSession:
 
 
 def cfg(**kw):
-    base = dict(dry_run=True, per_minute=100, per_group_seconds=0, trigger_mode="at")
+    base = dict(dry_run=True, per_minute=100, per_group_seconds=0, trigger_mode="at", ack_template="")
     base.update(kw)
     return AgentConfig(**base)
 
@@ -64,6 +64,16 @@ class TestPipeline(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertEqual(len(s.sent), 1)
         self.assertEqual(p.stats.answered, 1)
+
+    def test_ack_template_skips_brain(self):
+        s = FakeSession()
+        brain = FakeBrain()
+        p = Pipeline(cfg(ack_template="{time} 收到"), s, brain)
+        res = p.handle("退款多久", "群")
+        self.assertTrue(res["ok"])
+        self.assertEqual(brain.calls, 0)
+        self.assertEqual(len(s.sent), 1)
+        self.assertRegex(s.sent[0][1], r"^\d{2}:\d{2} 收到$")
 
     def test_handoff_not_sent(self):
         s = FakeSession()
