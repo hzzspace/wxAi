@@ -88,8 +88,7 @@ struct DashboardView: View {
                         .fixedSize(horizontal: false, vertical: true)
                     HStack(spacing: 6) {
                         dotPill("PC", ok: model.pcReachable == true, warn: model.pcReachable == nil)
-                        dotPill("广播", ok: model.ext.available ? (model.ext.active && model.ext.ws) : model.live,
-                                warn: !model.ext.available)
+                        dotPill("广播", ok: model.streaming, warn: !model.ext.available)
                         dotPill("键盘", ok: (ios?.keyboardClients ?? 0) > 0, warn: false)
                         dotPill("巡检", ok: agent?.online == true, warn: false)
                     }
@@ -230,7 +229,7 @@ struct DashboardView: View {
             )
             StepRow(
                 index: 2,
-                ok: model.ext.available ? (model.ext.active && model.ext.ws) : model.live,
+                ok: model.streaming,
                 title: "屏幕广播",
                 detail: broadcastDetail
             )
@@ -267,11 +266,9 @@ struct DashboardView: View {
     }
 
     private var broadcastDetail: String {
-        if !model.appGroupOK {
-            return model.live ? "PC 正在收帧（App Group 不可用，只能看 PC 端）" : "未推流"
-        }
-        if model.ext.active && model.ext.ws { return "wxAi Broadcast 推流中" }
-        if model.ext.active && !model.ext.ws { return "广播已开，但连不上 PC" }
+        if model.streaming { return model.ext.available && model.ext.ws ? "wxAi Broadcast 推流中" : "PC 正在收帧" }
+        if model.ext.available && model.ext.active && !model.ext.ws { return "广播已开，但连不上 PC" }
+        if !model.appGroupOK { return "未推流（App Group 不可用，只能看 PC 端）" }
         return "未开始 → 点下方「一键开始广播」"
     }
 
@@ -405,7 +402,7 @@ struct DashboardView: View {
     private var warnings: [String] {
         var out: [String] = []
         if !model.appGroupOK {
-            out.append("App Group 不可用：广播扩展的真实状态看不到，只能以 PC 端为准。重装时请保留 App Group 权限。")
+            out.append("App Group 不可用：手机上看不到扩展内部帧率，只能以 PC 端「推流」为准；推流正常时可以忽略这条。")
         }
         if !model.broadcastExt {
             out.append("没有找到广播扩展，无法推流。用 Sideloadly / 带扩展签名的 SideStore 重装这个包。")
