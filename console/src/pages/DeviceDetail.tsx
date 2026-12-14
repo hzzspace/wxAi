@@ -330,6 +330,14 @@ export default function DeviceDetail() {
           </>
         )}
         {status?.adaptive?.level > 0 && <> · 自动降档 L{status.adaptive.level}</>}
+        {status?.ackRttMs != null && (
+          <>
+            {' '}· 回执{' '}
+            <b style={{ color: status.ackRttMs < 200 ? '#00b42a' : status.ackRttMs < 500 ? '#ff7d00' : '#f53f3f' }}>
+              {status.ackRttMs}ms
+            </b>
+          </>
+        )}
         {status?.extVersion && <> · 扩展 v{status.extVersion}</>}
       </div>
       {status?.h264Unsupported && (

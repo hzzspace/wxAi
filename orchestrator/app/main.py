@@ -249,6 +249,7 @@ def _ios_slot(device: str) -> dict[str, Any]:
             "subs": set(),
             "conns": set(),
             "ws": None,
+            "sendLock": asyncio.Lock(),
             "config": {},
             "effective": {},
             "adaptive": {},
@@ -319,10 +320,18 @@ def _ios_config(device: str) -> dict[str, Any]:
     return {"code": 0, "data": {**target, "applied": applied, "adaptive": slot.get("adaptive") or {}}}
 
 
+def _ext_is_new(slot: dict[str, Any]) -> bool:
+    version = str((slot.get("caps") or {}).get("version") or "")
+    return version.startswith("0.5.2") or version.startswith("0.6")
+
+
 def _effective_config(slot: dict[str, Any]) -> dict[str, Any]:
     target = dict(DEFAULT_FRAME_CFG)
     target.update(slot.get("config") or {})
     level = max(0, min(int(slot.get("adaptLevel") or 0), len(ADAPT_LEVELS) - 1))
+    if not _ext_is_new(slot):
+        # 旧版没有 epoch 时间戳，服务端测不到积压；保守压在 L1，别升到 600p
+        level = max(level, 1)
     f, w, q = ADAPT_LEVELS[level]
     caps = slot.get("caps") or {}
     codec = str(target.get("codec") or "auto").lower()
@@ -352,7 +361,9 @@ async def _push_frame_config(device: str, slot: dict[str, Any], eff: dict[str, A
     ws = slot.get("ws")
     if ws is not None:
         try:
-            await ws.send_text(json.dumps({"type": "config", **eff}, ensure_ascii=False))
+            lock = slot.setdefault("sendLock", asyncio.Lock())
+            async with lock:
+                await ws.send_text(json.dumps({"type": "config", **eff}, ensure_ascii=False))
         except Exception:  # noqa: BLE001
             pass
     if reason:
@@ -467,14 +478,42 @@ async def _adaptive_loop() -> None:
                 slot["adaptiveError"] = str(exc)[:200]
 
 
-async def _ack_frame(ws: WebSocket, seq: int) -> None:
-    """帧回执：默认关闭。0.5.1 曾依赖它做流控，回执异常时反而把画面卡死。"""
-    if os.environ.get("WXAI_FRAME_ACK", "1") != "1":
+async def _ack_frame(ws: WebSocket, seq: int, slot: dict[str, Any] | None = None) -> None:
+    """帧回执：默认仅统计。0.5.1 曾依赖它做流控，回执异常时反而把画面卡死。"""
+    if slot is not None:
+        slot["ackSentAt"] = time.time()
+    if os.environ.get("WXAI_FRAME_ACK", "0") != "1":
         return
     try:
-        await ws.send_text(json.dumps({"type": "frame-ack", "seq": int(seq)}))
+        if slot is not None:
+            async with slot.setdefault("sendLock", asyncio.Lock()):
+                await ws.send_text(json.dumps({"type": "frame-ack", "seq": int(seq)}))
+        else:
+            await ws.send_text(json.dumps({"type": "frame-ack", "seq": int(seq)}))
     except Exception:  # noqa: BLE001
         pass
+
+
+async def _legacy_ack_pulse(slot: dict[str, Any], ws: WebSocket) -> None:
+    """给 0.5.1 的旧流控续命：它等回执才发下一帧，回执一旦丢/慢就卡成 0.x fps。
+
+    只对 0.5.2 以下的扩展生效；0.5.2 已经不需要回执。
+    """
+    while True:
+        await asyncio.sleep(0.05)
+        if slot.get("ws") is not ws:
+            return
+        version = str((slot.get("caps") or {}).get("version") or "")
+        if version.startswith("0.5.2") or version.startswith("0.6"):
+            return
+        last = float(slot.get("receivedAt") or 0)
+        if time.time() - last < 0.2:
+            continue
+        try:
+            async with slot.setdefault("sendLock", asyncio.Lock()):
+                await ws.send_text('{"type":"frame-ack","seq":0}')
+        except Exception:  # noqa: BLE001
+            return
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -982,13 +1021,16 @@ async def ios_frame_ws(ws: WebSocket):
     if not slot.get("receivedAt"):
         slot["adaptLevel"] = 1  # 首次先保守一档，稳定后再升
     IOS_FRAME_CONNECTED = True
+    pulse_task = asyncio.create_task(_legacy_ack_pulse(slot, ws))
     try:
         try:
             eff = _effective_config(slot)
             slot["effective"] = eff
             if eff.get("codec") == "h264" and not slot.get("h264Unsupported"):
                 slot["codecProbe"] = {"codec": "h264", "at": time.time()}
-            await ws.send_text(json.dumps({"type": "config", **eff}, ensure_ascii=False))
+            lock = slot.setdefault("sendLock", asyncio.Lock())
+            async with lock:
+                await ws.send_text(json.dumps({"type": "config", **eff}, ensure_ascii=False))
         except Exception:  # noqa: BLE001
             pass
         while True:
@@ -1003,7 +1045,10 @@ async def ios_frame_ws(ws: WebSocket):
                 if len(raw_bytes) > 28 and raw_bytes[:4] == b"WXH1":
                     vseq, vts, vw, vh, vflags = struct.unpack_from("<IQIII", raw_bytes, 4)
                     key = bool(vflags & 1)
-                    await _ack_frame(ws, vseq)
+                    prev_ack = slot.get("ackSentAt")
+                    if prev_ack:
+                        slot["ackRttMs"] = round((time.time() - float(prev_ack)) * 1000)
+                    await _ack_frame(ws, vseq, slot)
                     caps = dict(slot.get("caps") or {})
                     caps["h264"] = True
                     slot["caps"] = caps
@@ -1026,7 +1071,10 @@ async def ios_frame_ws(ws: WebSocket):
                     seq, ts, w, h = struct.unpack_from("<IQII", raw_bytes, 4)
                     meta = {"seq": seq, "ts": ts, "width": w, "height": h}
                     jpeg = raw_bytes[24:]
-                    await _ack_frame(ws, seq)
+                    prev_ack = slot.get("ackSentAt")
+                    if prev_ack:
+                        slot["ackRttMs"] = round((time.time() - float(prev_ack)) * 1000)
+                    await _ack_frame(ws, seq, slot)
             elif packet.get("text"):
                 try:
                     msg = json.loads(packet["text"])
@@ -1105,6 +1153,7 @@ async def ios_frame_ws(ws: WebSocket):
     except WebSocketDisconnect:
         pass
     finally:
+        pulse_task.cancel()
         slot.setdefault("conns", set()).discard(ws)
         if slot.get("ws") is ws:
             slot["ws"] = next(iter(slot.get("conns") or ()), None)
@@ -1369,6 +1418,7 @@ def _slot_summary(device: str, slot: dict[str, Any]) -> dict[str, Any]:
         "videoAgeMs": round((now - float(slot.get("videoAt") or 0)) * 1000) if slot.get("videoAt") else None,
         "videoSeq": (slot.get("videoMeta") or {}).get("seq"),
         "videoKB": round(len(slot.get("video") or b"") / 1024, 1),
+        "ackRttMs": slot.get("ackRttMs"),
     }
 
 
