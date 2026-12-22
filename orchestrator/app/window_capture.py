@@ -1,8 +1,9 @@
 """窗口采集：抓取 Mirrorfox（USB 投屏）窗口里的 iPhone 画面。
 
 为什么不用虚拟摄像头：Mirrorfox 免费版的虚拟摄像头只输出占位手机框；
-窗口里是真实的 60fps USB 画面。这里自动找到窗口中的手机屏幕矩形并只抓这一块，
-避免把工具栏/背景一起送进 OCR。
+窗口里是真实的 60fps USB 画面。这里用 **Windows Graphics Capture（WGC）**
+按窗口抓取，即使 Mirrorfox 被其它窗口遮挡也能拿到画面（屏幕像素抓取不行）；
+再自动识别窗口里的手机屏幕矩形并只抓这一块，避免把工具栏/背景送进 OCR。
 """
 
 from __future__ import annotations
@@ -49,12 +50,23 @@ class WindowCapture:
         self.error = ""
         self.running = False
         self.crop: tuple[int, int, int, int] | None = None
+        self._crop_box: tuple[int, int, int, int] | None = None
+        self._last_detect = 0.0
+        self._last_emit = 0.0
+        self._frame_at = 0.0
 
     # ------------------------------------------------------------------ window
     def _find(self) -> int:
         user32 = ctypes.windll.user32
         self._hwnd = user32.FindWindowW(None, self.title)
         return self._hwnd
+
+    @staticmethod
+    def _is_minimized(hwnd: int) -> bool:
+        try:
+            return bool(ctypes.windll.user32.IsIconic(hwnd))
+        except Exception:  # noqa: BLE001
+            return False
 
     def _client_rect(self) -> tuple[int, int, int, int] | None:
         if not self._hwnd:
@@ -67,9 +79,55 @@ class WindowCapture:
         user32.ClientToScreen(self._hwnd, ctypes.byref(pt))
         return (int(pt.x), int(pt.y), int(r.right - r.left), int(r.bottom - r.top))
 
+    def _ensure_fullscreen(self) -> None:
+        """恢复窗口并拉到全屏尺寸，让手机画面尽量大（~437px 宽 / 60fps）。
+
+        只调整位置大小，不抢前台焦点——WGC 抓窗口，被遮挡也没关系。
+        """
+        try:
+            user32 = ctypes.windll.user32
+            hwnd = self._hwnd or self._find()
+            if not hwnd:
+                return
+            sw = user32.GetSystemMetrics(0)
+            sh = user32.GetSystemMetrics(1)
+            r = _RECT()
+            user32.GetWindowRect(hwnd, ctypes.byref(r))
+            desired = (-8, -8, sw + 16, sh + 16)
+            if self._is_minimized(hwnd):
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE（不激活）
+                time.sleep(0.4)
+                user32.GetWindowRect(hwnd, ctypes.byref(r))
+            if (r.left, r.top, r.right - r.left, r.bottom - r.top) != desired:
+                # SWP_NOACTIVATE | SWP_NOZORDER
+                user32.SetWindowPos(hwnd, 0, desired[0], desired[1], desired[2], desired[3], 0x0014)
+                time.sleep(0.5)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("调整 Mirrorfox 窗口失败：%s", exc)
+
+    # ---------------------------------------------------------------- detect
+    @staticmethod
+    def _has_content(shot) -> bool:
+        """判断抓取区域是否是真实手机画面（过滤 Mirrorfox 蓝底占位/纯色）。"""
+        try:
+            import cv2
+            import numpy as np
+        except Exception:  # noqa: BLE001
+            return True
+        if shot is None or shot.size == 0:
+            return False
+        gray = cv2.cvtColor(shot, cv2.COLOR_BGR2GRAY)
+        if float(gray.std()) < 8.0:
+            return False
+        b = shot[:, :, 0].astype(np.int16)
+        g = shot[:, :, 1].astype(np.int16)
+        r = shot[:, :, 2].astype(np.int16)
+        blue_frac = float(((b - np.maximum(g, r)) > 30).mean())
+        return blue_frac <= 0.45
+
     @staticmethod
     def _detect_phone(img) -> tuple[int, int, int, int] | None:
-        """在窗口客户区里找最大的竖屏亮块（手机画面）。"""
+        """在窗口画面里找手机屏幕矩形（竖屏长条，深色/浅色界面都适用）。"""
         try:
             import cv2
             import numpy as np
@@ -77,31 +135,78 @@ class WindowCapture:
             return None
         h, w = img.shape[:2]
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-        mask = ((hsv[:, :, 2] > 90) & (hsv[:, :, 1] > 35)).astype(np.uint8) * 255
-        kernel = np.ones((5, 5), np.uint8)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=2)
-        n, _labels, stats, _cents = cv2.connectedComponentsWithStats(mask, 8)
         best = None
-        for i in range(1, n):
-            x, y, cw, ch, area = (int(stats[i, k]) for k in range(5))
-            if ch < h * 0.45 or cw < 80 or area < h * w * 0.08:
+        # 1) 边缘矩形：手机外框在任何界面（含深色夜间模式）都有清晰边界
+        edges = cv2.Canny(gray, 30, 90)
+        edges = cv2.dilate(edges, np.ones((3, 3), np.uint8), iterations=1)
+        contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+        for c in contours:
+            x, y, cw, ch = cv2.boundingRect(c)
+            if ch < h * 0.35 or cw < 120 or cw * ch < h * w * 0.06:
                 continue
             ratio = cw / max(1, ch)
-            if ratio < 0.30 or ratio > 0.70:
+            if ratio < 0.35 or ratio > 0.62:
                 continue
-            if best is None or area > best[4]:
-                best = (x, y, cw, ch, area)
+            if best is None or cw * ch > best[4]:
+                best = (x, y, cw, ch, cw * ch)
+        # 2) 亮色块兜底（浅色界面 / 边缘弱时）
+        if best is None:
+            hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+            mask = ((hsv[:, :, 2] > 90) & (hsv[:, :, 1] > 35)).astype(np.uint8) * 255
+            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8), iterations=2)
+            n, _labels, stats, _cents = cv2.connectedComponentsWithStats(mask, 8)
+            for i in range(1, n):
+                x, y, cw, ch, area = (int(stats[i, k]) for k in range(5))
+                if ch < h * 0.45 or cw < 80 or area < h * w * 0.08:
+                    continue
+                ratio = cw / max(1, ch)
+                if ratio < 0.30 or ratio > 0.70:
+                    continue
+                if best is None or area > best[4]:
+                    best = (x, y, cw, ch, area)
         if best is None:
             return None
         x, y, cw, ch = best[:4]
-        # 真实手机画面一定有文字/图标/壁纸细节；Mirrorfox 的“暂无设备”蓝底是平滑渐变
+        sub_c = img[y : y + ch, x : x + cw]
         sub = gray[y : y + ch, x : x + cw]
-        if sub.size == 0 or float(sub.std()) < 14.0:
+        if sub.size == 0:
+            return None
+        # Mirrorfox 无设备时左侧面板是饱和蓝渐变 + “添加设备”：蓝占比极高
+        b = sub_c[:, :, 0].astype(np.int16)
+        g = sub_c[:, :, 1].astype(np.int16)
+        r = sub_c[:, :, 2].astype(np.int16)
+        blue_frac = float(((b - np.maximum(g, r)) > 30).mean())
+        if blue_frac > 0.45:
+            return None
+        if float(sub.std()) < 8.0:
             return None
         # 略微收进 1%，避开圆角/边框
         mx, my = int(cw * 0.01), int(ch * 0.01)
-        return (x + mx, y + my, max(1, cw - 2 * mx), max(1, ch - 2 * my))
+        x, y, cw, ch = x + mx, y + my, max(1, cw - 2 * mx), max(1, ch - 2 * my)
+
+        # 3) 精修：去掉外框/边框/工具栏，只留真正的屏幕内容
+        #    以候选框右/下边缘的 Mirrorfox 背景色为基准，逐行/逐列算“非背景占比”
+        ox, oy = max(0, x - mx), max(0, y - my)
+        sub_full = img[oy : min(h, y + ch + my), ox : min(w, x + cw + mx)].astype(np.int16)
+        sh, sw = sub_full.shape[:2]
+        if sh > 80 and sw > 40:
+            bg = np.median(
+                np.concatenate([sub_full[:, max(0, sw - 4) :].reshape(-1, 3), sub_full[max(0, sh - 4) :].reshape(-1, 3)]),
+                axis=0,
+            )
+            diff = np.abs(sub_full - bg).sum(axis=2) > 40
+            rows = diff.mean(axis=1)
+            cols = diff.mean(axis=0)
+            ys = np.where(rows > 0.6)[0]
+            xs = np.where(cols > 0.4)[0]
+            if len(ys) > 60 and len(xs) > 30:
+                rx0, rx1 = int(xs[0]), int(xs[-1]) + 1
+                ry0, ry1 = int(ys[0]), int(ys[-1]) + 1
+                rw, rh = rx1 - rx0, ry1 - ry0
+                ratio2 = rw / max(1, rh)
+                if rw >= cw * 0.6 and rh >= ch * 0.6 and 0.40 <= ratio2 <= 0.52:
+                    return (ox + rx0, oy + ry0, rw, rh)
+        return (x, y, cw, ch)
 
     # ------------------------------------------------------------------ loop
     def start(self) -> bool:
@@ -111,100 +216,162 @@ class WindowCapture:
             self.error = f"找不到窗口「{self.title}」"
             return False
         try:
-            user32 = ctypes.windll.user32
-            user32.ShowWindow(self._hwnd, 3)  # 最大化，手机画面最大
-            user32.SetForegroundWindow(self._hwnd)
-            time.sleep(0.6)
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            import mss  # noqa: F401
+            import windows_capture  # noqa: F401
         except Exception as exc:  # noqa: BLE001
-            self.error = f"缺少 mss：{exc}"
+            self.error = f"缺少 windows-capture：{exc}（pip install windows-capture）"
             return False
+        self._ensure_fullscreen()
         self._stop.clear()
+        self._crop_box = None
+        self._last_detect = 0.0
+        self.error = ""
         self._thread = threading.Thread(target=self._loop, name="wxai-window", daemon=True)
         self.running = True
         self._thread.start()
         return True
 
-    def _loop(self) -> None:
-        import mss
+    def _process(self, buf) -> None:
+        """处理一帧 WGC 画面（BGRA ndarray）。"""
         import cv2
         import numpy as np
 
-        period = 1.0 / self.fps
-        with mss.mss() as sct:
-            last_detect = 0.0
-            mon = None
-            while not self._stop.is_set():
-                started = time.time()
+        now = time.time()
+        self._frame_at = now
+        if now - self._last_emit < (0.92 / self.fps):
+            return
+        full = None
+        if self._crop_box is None or now - self._last_detect > 2.0:
+            full = np.ascontiguousarray(buf[:, :, :3])
+            phone = self._detect_phone(full)
+            self._last_detect = now
+            if phone is None:
+                if self._crop_box is not None:
+                    x, y, w, h = self._crop_box
+                    probe = full[y : y + h, x : x + w]
+                    if not self._has_content(probe):
+                        self._crop_box = None
+                        self.crop = None
+                if self._crop_box is None:
+                    self.error = "未检测到手机画面（Mirrorfox 暂无设备/未投屏）"
+                    return
+            else:
+                self._crop_box = phone
+                self.crop = phone
+        if self._crop_box is None:
+            return
+        x, y, w, h = self._crop_box
+        H, W = buf.shape[:2]
+        if x < 0 or y < 0 or x + w > W or y + h > H:
+            # 窗口尺寸变了，下一帧重新检测
+            self._crop_box = None
+            self._last_detect = 0.0
+            return
+        shot = np.ascontiguousarray(buf[y : y + h, x : x + w, :3])
+        if shot.size == 0:
+            return
+        hh, ww = shot.shape[:2]
+        if max(hh, ww) > self.max_side:
+            scale = self.max_side / max(hh, ww)
+            shot = cv2.resize(shot, (int(ww * scale), int(hh * scale)), interpolation=cv2.INTER_AREA)
+            hh, ww = shot.shape[:2]
+        ok, enc = cv2.imencode(".jpg", shot, [int(cv2.IMWRITE_JPEG_QUALITY), self.quality])
+        if not ok:
+            return
+        jpeg = enc.tobytes()
+        self.seq += 1
+        self._last_emit = now
+        meta = {
+            "device": self.device,
+            "seq": self.seq,
+            "ts": int(now * 1000),
+            "width": ww,
+            "height": hh,
+            "src": "usb",
+            "receivedAt": now,
+        }
+        self.meta = meta
+        self.error = ""
+        if self.on_frame:
+            try:
+                self.on_frame(jpeg, meta)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("on_frame 回调异常：%s", exc)
+
+    def _loop(self) -> None:
+        from windows_capture import WindowsCapture
+
+        while not self._stop.is_set():
+            hwnd = self._find()
+            if not hwnd:
+                self.error = f"窗口「{self.title}」已关闭"
+                time.sleep(0.5)
+                continue
+            if self._is_minimized(hwnd):
+                self._ensure_fullscreen()
+            try:
+                cap = WindowsCapture(window_hwnd=hwnd, cursor_capture=False)
+            except Exception as exc:  # noqa: BLE001
+                self.error = f"WGC 初始化失败：{exc}"
+                time.sleep(0.8)
+                continue
+            ctl = {"control": None}
+            self._frame_at = 0.0
+
+            @cap.event
+            def on_frame_arrived(frame, control):
+                ctl["control"] = control
                 try:
-                    if not self._find():
-                        self.error = f"窗口「{self.title}」已关闭"
-                        time.sleep(0.5)
-                        continue
-                    cr = self._client_rect()
-                    if cr is None:
-                        time.sleep(0.2)
-                        continue
-                    cx, cy, cw, ch = cr
-                    # 每 2 秒重新检测手机区域；窗口大小变化也重测
-                    if mon is None or time.time() - last_detect > 2.0:
-                        full = np.array(sct.grab({"left": cx, "top": cy, "width": cw, "height": ch}))[:, :, :3]
-                        phone = self._detect_phone(full)
-                        if phone is None:
-                            self.error = "未检测到手机画面（Mirrorfox 暂无设备/未投屏）"
-                            mon = None
-                            last_detect = time.time()
-                            time.sleep(0.2)
-                            continue
-                        px, py, pw, ph = phone
-                        self.crop = (px, py, pw, ph)
-                        mon = {
-                            "left": cx + px,
-                            "top": cy + py,
-                            "width": max(2, min(pw, cw - px)),
-                            "height": max(2, min(ph, ch - py)),
-                        }
-                        last_detect = time.time()
-                    shot = np.array(sct.grab(mon))[:, :, :3]
-                    if shot.size == 0:
-                        continue
-                    h, w = shot.shape[:2]
-                    if max(h, w) > self.max_side:
-                        scale = self.max_side / max(h, w)
-                        shot = cv2.resize(shot, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
-                        h, w = shot.shape[:2]
-                    ok, enc = cv2.imencode(".jpg", shot, [int(cv2.IMWRITE_JPEG_QUALITY), self.quality])
-                    if not ok:
-                        continue
-                    jpeg = enc.tobytes()
-                    self.seq += 1
-                    now = time.time()
-                    meta = {
-                        "device": self.device,
-                        "seq": self.seq,
-                        "ts": int(now * 1000),
-                        "width": w,
-                        "height": h,
-                        "src": "usb",
-                        "receivedAt": now,
-                    }
-                    self.meta = meta
-                    self.error = ""
-                    if self.on_frame:
-                        self.on_frame(jpeg, meta)
+                    self._process(frame.frame_buffer)
                 except Exception as exc:  # noqa: BLE001
                     self.error = str(exc)[:200]
-                    time.sleep(0.3)
-                time.sleep(max(0.0, period - (time.time() - started)))
+
+            @cap.event
+            def on_closed():
+                pass
+
+            try:
+                control = cap.start_free_threaded()
+                ctl["control"] = control
+            except Exception as exc:  # noqa: BLE001
+                self.error = f"WGC 启动失败：{exc}"
+                time.sleep(1.0)
+                continue
+            started = time.time()
+            reason = ""
+            while not self._stop.is_set():
+                time.sleep(0.3)
+                hwnd = self._find()
+                if not hwnd:
+                    reason = "closed"
+                    break
+                if self._is_minimized(hwnd):
+                    self._ensure_fullscreen()
+                    started = time.time()
+                    continue
+                if self._frame_at < started - 0.5 and time.time() - started > 2.5:
+                    reason = "no-frames"
+                    break
+                if self._frame_at and time.time() - self._frame_at > 3.0:
+                    reason = "stalled"
+                    break
+            try:
+                if ctl["control"] is not None:
+                    ctl["control"].stop()
+            except Exception:  # noqa: BLE001
+                pass
+            if self._stop.is_set():
+                break
+            if reason == "closed":
+                self.error = f"窗口「{self.title}」已关闭"
+            else:
+                self.error = "窗口画面流中断，正在重连…"
+            time.sleep(0.4)
 
     def stop(self) -> None:
         self._stop.set()
         self.running = False
         if self._thread is not None:
-            self._thread.join(timeout=2)
+            self._thread.join(timeout=3)
             self._thread = None
 
     def status(self) -> dict:
