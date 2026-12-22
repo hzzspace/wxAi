@@ -2114,6 +2114,11 @@ async def ios_pointer_cursor(device: str, body: dict | None = None):
         img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
         if img is None:
             return None
+        fw = img.shape[1]
+        min_side = max(5, int(round(fw * 0.013)))
+        max_side = max(14, int(round(fw * 0.09)))
+        min_area = max(24, int(round(fw * fw * 0.00022)))
+        max_area = max(400, int(round(fw * fw * 0.0075)))
         hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
         mask = cv2.inRange(hsv, (0, 140, 90), (10, 255, 255)) | cv2.inRange(
             hsv, (170, 140, 90), (180, 255, 255)
@@ -2124,7 +2129,7 @@ async def ios_pointer_cursor(device: str, body: dict | None = None):
             area = int(stats[i, 4])
             w = int(stats[i, 2])
             h = int(stats[i, 3])
-            if area < 120 or area > 3000 or w < 9 or h < 9 or w > 60 or h > 60:
+            if area < min_area or area > max_area or w < min_side or h < min_side or w > max_side or h > max_side:
                 continue
             ratio = w / max(1, h)
             if ratio < 0.55 or ratio > 1.8:
@@ -2136,7 +2141,7 @@ async def ios_pointer_cursor(device: str, body: dict | None = None):
         if hint is not None:
             nearest = min(cands, key=lambda c: (c[0] - hint[0]) ** 2 + (c[1] - hint[1]) ** 2)
             dist2 = (nearest[0] - hint[0]) ** 2 + (nearest[1] - hint[1]) ** 2
-            if dist2 <= 260.0 ** 2:
+            if dist2 <= (fw * 0.4) ** 2:
                 best = nearest
         return {
             "x": best[0],

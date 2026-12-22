@@ -57,7 +57,39 @@ class WindowCapture:
 
     # ------------------------------------------------------------------ window
     def _find(self) -> int:
+        """按标题自动查找 Mirrorfox 主窗口（忽略隐藏/不可见窗口）。"""
         user32 = ctypes.windll.user32
+        found: list[tuple[int, int]] = []  # (area, hwnd)
+        EnumProc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+        target = (self.title or "").strip().lower()
+
+        def _cb(hwnd, _lparam):
+            try:
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                n = user32.GetWindowTextLengthW(hwnd)
+                if n <= 0:
+                    return True
+                buf = ctypes.create_unicode_buffer(n + 1)
+                user32.GetWindowTextW(hwnd, buf, n + 1)
+                if target not in buf.value.strip().lower():
+                    return True
+                r = _RECT()
+                user32.GetWindowRect(hwnd, ctypes.byref(r))
+                found.append(((r.right - r.left) * (r.bottom - r.top), int(hwnd)))
+            except Exception:  # noqa: BLE001
+                pass
+            return True
+
+        try:
+            user32.EnumWindows(EnumProc(_cb), 0)
+        except Exception:  # noqa: BLE001
+            pass
+        if found:
+            found.sort(reverse=True)
+            self._hwnd = found[0][1]
+            return self._hwnd
+        # 兜底：标题精确匹配（隐藏窗口）
         self._hwnd = user32.FindWindowW(None, self.title)
         return self._hwnd
 
@@ -79,31 +111,19 @@ class WindowCapture:
         user32.ClientToScreen(self._hwnd, ctypes.byref(pt))
         return (int(pt.x), int(pt.y), int(r.right - r.left), int(r.bottom - r.top))
 
-    def _ensure_fullscreen(self) -> None:
-        """恢复窗口并拉到全屏尺寸，让手机画面尽量大（~437px 宽 / 60fps）。
+    def _ensure_restored(self) -> None:
+        """最小化时恢复窗口（不抢焦点、不改大小）。
 
-        只调整位置大小，不抢前台焦点——WGC 抓窗口，被遮挡也没关系。
+        WGC 按窗口抓取，不需要铺满屏幕；窗口大小完全交给用户，保持小窗即可。
         """
         try:
             user32 = ctypes.windll.user32
             hwnd = self._hwnd or self._find()
-            if not hwnd:
-                return
-            sw = user32.GetSystemMetrics(0)
-            sh = user32.GetSystemMetrics(1)
-            r = _RECT()
-            user32.GetWindowRect(hwnd, ctypes.byref(r))
-            desired = (-8, -8, sw + 16, sh + 16)
-            if self._is_minimized(hwnd):
+            if hwnd and self._is_minimized(hwnd):
                 user32.ShowWindow(hwnd, 9)  # SW_RESTORE（不激活）
                 time.sleep(0.4)
-                user32.GetWindowRect(hwnd, ctypes.byref(r))
-            if (r.left, r.top, r.right - r.left, r.bottom - r.top) != desired:
-                # SWP_NOACTIVATE | SWP_NOZORDER
-                user32.SetWindowPos(hwnd, 0, desired[0], desired[1], desired[2], desired[3], 0x0014)
-                time.sleep(0.5)
         except Exception as exc:  # noqa: BLE001
-            log.debug("调整 Mirrorfox 窗口失败：%s", exc)
+            log.debug("恢复 Mirrorfox 窗口失败：%s", exc)
 
     # ---------------------------------------------------------------- detect
     @staticmethod
@@ -220,10 +240,11 @@ class WindowCapture:
         except Exception as exc:  # noqa: BLE001
             self.error = f"缺少 windows-capture：{exc}（pip install windows-capture）"
             return False
-        self._ensure_fullscreen()
+        self._ensure_restored()
         self._stop.clear()
         self._crop_box = None
         self._last_detect = 0.0
+        self._shape = None
         self.error = ""
         self._thread = threading.Thread(target=self._loop, name="wxai-window", daemon=True)
         self.running = True
@@ -237,6 +258,11 @@ class WindowCapture:
 
         now = time.time()
         self._frame_at = now
+        # 窗口被移动/缩放 / 布局变化（如切紧凑视图）→ 立刻重新识别手机画面区域
+        if self._shape != buf.shape:
+            self._shape = buf.shape
+            self._crop_box = None
+            self._last_detect = 0.0
         if now - self._last_emit < (0.92 / self.fps):
             return
         full = None
@@ -307,7 +333,7 @@ class WindowCapture:
                 time.sleep(0.5)
                 continue
             if self._is_minimized(hwnd):
-                self._ensure_fullscreen()
+                self._ensure_restored()
             try:
                 cap = WindowsCapture(window_hwnd=hwnd, cursor_capture=False)
             except Exception as exc:  # noqa: BLE001
@@ -345,7 +371,7 @@ class WindowCapture:
                     reason = "closed"
                     break
                 if self._is_minimized(hwnd):
-                    self._ensure_fullscreen()
+                    self._ensure_restored()
                     started = time.time()
                     continue
                 if self._frame_at < started - 0.5 and time.time() - started > 2.5:
