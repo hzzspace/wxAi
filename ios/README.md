@@ -115,3 +115,5 @@ Shared/                  App Group 配置、协议、WebSocket 客户端
 - `.github/workflows/ios-build.yml`：GitHub Actions 构建 unsigned IPA
 
 <!-- rebuild trigger 2026-12-24: default port 8118 -->
+
+<!-- rebuild trigger 2: runner capacity retry -->
