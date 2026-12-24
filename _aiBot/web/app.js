@@ -109,9 +109,13 @@
       capOk ? `画面 ${cap.width || '?'}×${cap.height || '?'} · ${cap.fps || 0}fps` : '画面未就绪',
       cap.error || `窗口：${cap.title || 'Mirrorfox'}${cap.crop ? ' · 裁剪 ' + cap.crop.join(',') : ''}`));
     const esp = st.esp32 || {};
-    out.push(pill(esp.connected ? 'ok' : 'err',
-      esp.connected ? `ESP32 ${esp.port || ''} · ${esp.rtt_ms || 0}ms` : 'ESP32 未连接',
-      esp.error || ''));
+    if (esp.connected && esp.mounted === false) {
+      out.push(pill('warn', `ESP32 ${esp.port || ''} · 蓝牙未连`, 'iPhone 设置→蓝牙 里连接 wxAi HID'));
+    } else {
+      out.push(pill(esp.connected ? 'ok' : 'err',
+        esp.connected ? `ESP32 ${esp.port || ''}${esp.mounted ? ' · BLE✓' : ''}` : 'ESP32 未连接',
+        esp.error || ''));
+    }
     const kb = (st.keyboard || {}).clients || 0;
     out.push(pill(kb > 0 ? 'ok' : 'warn', kb > 0 ? `键盘 ×${kb}` : '键盘未连', 'wxAi Keyboard 扩展：微信输入框弹出时自动连接'));
     const pt = st.patrol || {};

@@ -13,6 +13,7 @@ from .config import BASE_DIR, DATA_DIR, ConfigStore, GroupStore
 from .esp32 import SerialLink, SerialLinkError
 from .frames import FrameHub
 from .keyboard import KeyboardBridge
+from .legacy_bridge import LegacyKeyboardBridge
 from .logs import get_log, setup_logging
 from .patrol import Patrol
 from .phone import Phone, PhoneError
@@ -37,6 +38,7 @@ class Runner:
         self.op_lock = threading.RLock()
         self.calibrating = False
         self._serial_error = ""
+        self._esp_status: dict = {}
         self._serial_was_connected = False
         self._serial_last_warn = 0.0
         self._stop_evt = threading.Event()
@@ -44,6 +46,7 @@ class Runner:
         self.phone = Phone(self)
         self.automation = Automation(self)
         self.patrol = Patrol(self)
+        self.legacy_kb = LegacyKeyboardBridge(self)
 
         self._serial_thread: threading.Thread | None = None
         self._started = False
@@ -55,6 +58,7 @@ class Runner:
         self._started = True
         self.log.ok("aiBot 启动中…")
         self.capture.start()
+        self.legacy_kb.start()
         self._serial_thread = threading.Thread(target=self._serial_loop, name="aibot-serial-mon", daemon=True)
         self._serial_thread.start()
         self.patrol.start_thread()
@@ -62,6 +66,10 @@ class Runner:
     def shutdown(self) -> None:
         self._stop_evt.set()
         self.patrol.stop_thread()
+        try:
+            self.legacy_kb.stop()
+        except Exception:  # noqa: BLE001
+            pass
         try:
             self.capture.stop()
         except Exception:  # noqa: BLE001
@@ -83,6 +91,7 @@ class Runner:
                     ok = self.link.connect(attempts=1)
                     if ok:
                         self._serial_error = ""
+                        self._esp_status = {}
                         self._serial_was_connected = True
                         self.log.ok(f"ESP32 串口在线：{self.link.port}")
                     elif self._serial_was_connected or time.time() - self._serial_last_warn > 15:
@@ -94,10 +103,15 @@ class Runner:
                     continue
                 try:
                     self.link.ping()
+                    try:
+                        self._esp_status = self.link.status()
+                    except Exception:  # noqa: BLE001
+                        pass
                 except Exception as exc:  # noqa: BLE001
                     self.log.warn(f"ESP32 心跳失败：{exc}，正在重连…")
                     self._serial_error = f"ESP32 心跳失败：{exc}"
                     self.link.close()
+                    self._esp_status = {}
                     self._serial_was_connected = False
                     time.sleep(0.6)
                     continue
@@ -261,7 +275,7 @@ class Runner:
         return {
             "time": time.strftime("%H:%M:%S"),
             "capture": cap,
-            "esp32": {**self.link.info(), "error": self._serial_error},
+            "esp32": {**self.link.info(), "error": self._serial_error, "mounted": bool(self._esp_status.get("mounted")), "active": bool(self._esp_status.get("active"))},
             "keyboard": {"clients": self.kb.count(str(cfg.get("device") or "iphone12"))},
             "patrol": self.patrol.status(),
             "queue": self.queue.snapshot(30),

@@ -350,7 +350,8 @@ def create_app(base_dir: Path = BASE_DIR) -> FastAPI:
         cfg = runner.cfg_store.get()
         device = ws.query_params.get("device") or str(cfg.get("device") or "iphone12")
         kb = runner.kb
-        kb.register(ws, device)
+        loop = asyncio.get_running_loop()
+        kb.register(ws, device, loop, lambda text, _ws=ws: _ws.send_text(text))
         try:
             await ws.send_text(json.dumps({"type": "hello"}, ensure_ascii=False))
             while True:

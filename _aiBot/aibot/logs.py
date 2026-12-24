@@ -130,5 +130,5 @@ def setup_logging(data_dir: Path, level: str = "INFO") -> None:
     root.addHandler(bus_handler)
     root.addHandler(fh)
     # 降低第三方噪音
-    for name in ("uvicorn.access", "uvicorn.error", "websockets", "PIL"):
+    for name in ("uvicorn.access", "uvicorn.error", "websockets", "PIL", "httpx"):
         logging.getLogger(name).setLevel(logging.WARNING)

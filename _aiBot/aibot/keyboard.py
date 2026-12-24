@@ -18,7 +18,8 @@ log = get_log("键盘")
 
 class KeyboardBridge:
     def __init__(self) -> None:
-        self._clients: dict[object, str] = {}
+        # ws -> {"device": str, "loop": event loop, "send": async fn(text)}
+        self._clients: dict[object, dict] = {}
         self._lock = threading.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
 
@@ -26,39 +27,46 @@ class KeyboardBridge:
         self._loop = loop
 
     # ------------------------------------------------------------------ 注册
-    def register(self, ws: object, device: str) -> None:
+    def register(self, ws: object, device: str, loop=None, sender=None) -> None:
+        loop = loop or self._loop
+        if sender is None:
+            def sender(text: str, _ws=ws):
+                return _ws.send_text(text)
+        entry = {"device": device or "", "loop": loop, "send": sender}
         with self._lock:
-            self._clients[ws] = device
+            self._clients[ws] = entry
         log.ok(f"键盘扩展已连接（device={device}，在线 {self.count()}）")
 
     def unregister(self, ws: object) -> None:
         with self._lock:
-            dev = self._clients.pop(ws, None)
-        if dev is not None:
-            log.warn(f"键盘扩展断开（device={dev}，在线 {self.count()}）")
+            entry = self._clients.pop(ws, None)
+        if entry is not None:
+            log.warn(f"键盘扩展断开（device={entry.get('device')}，在线 {self.count()}）")
 
     def count(self, device: str | None = None) -> int:
         with self._lock:
             if device:
-                return sum(1 for d in self._clients.values() if d == device)
+                return sum(1 for e in self._clients.values() if e.get("device") == device)
             return len(self._clients)
 
     # ------------------------------------------------------------------ 发送
     def _send_all(self, payload: dict, device: str | None = None, timeout: float = 1.5) -> int:
-        loop = self._loop
         with self._lock:
-            targets = [ws for ws, d in self._clients.items() if not device or d == device]
+            targets = [
+                (ws, e) for ws, e in self._clients.items() if not device or e.get("device") == device
+            ]
         if not targets:
-            return 0
-        if loop is None or not loop.is_running():
-            log.warn("键盘桥事件循环未就绪")
             return 0
         text = json.dumps(payload, ensure_ascii=False)
         sent = 0
         dead = []
-        for ws in targets:
+        for ws, entry in targets:
+            loop = entry.get("loop")
             try:
-                fut = asyncio.run_coroutine_threadsafe(ws.send_text(text), loop)
+                if loop is None or not loop.is_running():
+                    dead.append(ws)
+                    continue
+                fut = asyncio.run_coroutine_threadsafe(entry["send"](text), loop)
                 fut.result(timeout=timeout)
                 sent += 1
             except Exception:  # noqa: BLE001
@@ -72,7 +80,17 @@ class KeyboardBridge:
     def insert(self, text: str, device: str | None = None) -> int:
         if not text:
             return 0
-        return self._send_all({"type": "insert", "text": str(text)}, device)
+        # 长文本分块发送，避免单帧过大或输入法丢字
+        content = str(text)
+        if len(content) <= 60:
+            return self._send_all({"type": "insert", "text": content}, device)
+        sent = 0
+        for i in range(0, len(content), 60):
+            got = self._send_all({"type": "insert", "text": content[i : i + 60]}, device)
+            if not got:
+                return 0
+            sent = max(sent, got)
+        return sent
 
     def send(self, device: str | None = None) -> int:
         return self._send_all({"type": "send"}, device)
