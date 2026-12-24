@@ -1,6 +1,9 @@
-"""红点指针识别（iOS 外接鼠标的红色指针点）。
+"""鼠标指针识别：iOS 外接鼠标的红色圆点。
 
-阈值按画面宽度自适应：校准/闭环在 440~1170 宽的画面下都能用。
+- 红色掩码：r 高且明显偏红（兼容半透明/边缘抗锯齿）；
+- 尺寸过滤：指针直径约 0.068×画面宽（界面红点角标约 0.047×宽，被过滤掉）；
+- 贴边裁剪时（指针顶到屏幕边缘）按最大边判断并允许贴边候选；
+- 可选 hint：在 0.45×画面宽范围内就近选择。
 """
 
 from __future__ import annotations
@@ -17,37 +20,51 @@ def detect(jpeg_bytes: bytes, hint: tuple[float, float] | None = None) -> dict |
     img = cv2.imdecode(np.frombuffer(jpeg_bytes, np.uint8), cv2.IMREAD_COLOR)
     if img is None:
         return None
-    fw = img.shape[1]
-    min_side = max(5, int(round(fw * 0.013)))
-    max_side = max(14, int(round(fw * 0.09)))
-    min_area = max(24, int(round(fw * fw * 0.00022)))
-    max_area = max(400, int(round(fw * fw * 0.0075)))
-    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-    mask = cv2.inRange(hsv, (0, 140, 90), (10, 255, 255)) | cv2.inRange(hsv, (170, 140, 90), (180, 255, 255))
+    h, w = img.shape[:2]
+    if h <= 0 or w <= 0:
+        return None
+    b = img[:, :, 0].astype(np.int16)
+    g = img[:, :, 1].astype(np.int16)
+    r = img[:, :, 2].astype(np.int16)
+    mask = ((r > 130) & ((r - np.maximum(g, b)) > 55)).astype(np.uint8) * 255
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
     n, _labels, stats, cents = cv2.connectedComponentsWithStats(mask, 8)
+    ref = w * 0.068
+    min_area = max(30, int(w * w * 0.00035))
     cands = []
     for i in range(1, n):
-        area = int(stats[i, 4])
-        w = int(stats[i, 2])
-        h = int(stats[i, 3])
-        if area < min_area or area > max_area or w < min_side or h < min_side or w > max_side or h > max_side:
+        x, y, cw, ch, area = (int(stats[i, k]) for k in range(5))
+        if area < min_area:
             continue
-        ratio = w / max(1, h)
-        if ratio < 0.55 or ratio > 1.8:
+        ratio = cw / max(1, ch)
+        if not (0.40 <= ratio <= 2.5):
             continue
-        cands.append((int(cents[i][0]), int(cents[i][1]), area))
+        clipped = x <= 1 or y <= 1 or x + cw >= w - 1 or y + ch >= h - 1
+        mx, mn = max(cw, ch), min(cw, ch)
+        if mx < w * 0.052 or mx > w * 0.13:
+            continue
+        if not clipped and mn < w * 0.048:
+            continue
+        cands.append(
+            {
+                "x": int(round(cents[i][0])),
+                "y": int(round(cents[i][1])),
+                "w": cw,
+                "h": ch,
+                "area": area,
+                "clipped": clipped,
+                "size": mx,
+            }
+        )
     if not cands:
         return None
-    best = max(cands, key=lambda c: c[2])
     if hint is not None:
-        nearest = min(cands, key=lambda c: (c[0] - hint[0]) ** 2 + (c[1] - hint[1]) ** 2)
-        dist2 = (nearest[0] - hint[0]) ** 2 + (nearest[1] - hint[1]) ** 2
-        if dist2 <= (fw * 0.4) ** 2:
-            best = nearest
-    return {
-        "x": best[0],
-        "y": best[1],
-        "area": best[2],
-        "width": img.shape[1],
-        "height": img.shape[0],
-    }
+        near = min(cands, key=lambda c: (c["x"] - hint[0]) ** 2 + (c["y"] - hint[1]) ** 2)
+        if (near["x"] - hint[0]) ** 2 + (near["y"] - hint[1]) ** 2 <= (w * 0.45) ** 2:
+            out = dict(near)
+            out.update({"width": w, "height": h})
+            return out
+    best = min(cands, key=lambda c: abs(c["size"] - ref))
+    out = dict(best)
+    out.update({"width": w, "height": h})
+    return out

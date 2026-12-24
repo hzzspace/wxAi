@@ -122,6 +122,15 @@ class WindowCapture:
         except Exception as exc:  # noqa: BLE001
             log.debug(f"恢复 Mirrorfox 窗口失败：{exc}")
 
+    @staticmethod
+    def _window_size(hwnd: int) -> tuple[int, int]:
+        try:
+            r = _RECT()
+            ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(r))
+            return (int(r.right - r.left), int(r.bottom - r.top))
+        except Exception:  # noqa: BLE001
+            return (0, 0)
+
     # ---------------------------------------------------------------- detect
     @staticmethod
     def _has_content(shot) -> bool:
@@ -139,11 +148,66 @@ class WindowCapture:
         g = shot[:, :, 1].astype(np.int16)
         r = shot[:, :, 2].astype(np.int16)
         blue_frac = float(((b - np.maximum(g, r)) > 30).mean())
-        return blue_frac <= 0.45
+        return blue_frac <= 0.62
+
+    @staticmethod
+    def _looks_like_screen(sub) -> bool:
+        """排除蓝底占位/纯色：必须有一定细节且不是大片饱和蓝。"""
+        try:
+            import cv2
+            import numpy as np
+        except Exception:  # noqa: BLE001
+            return True
+        if sub is None or sub.size == 0:
+            return False
+        gray = cv2.cvtColor(sub, cv2.COLOR_BGR2GRAY)
+        if float(gray.std()) < 8.0:
+            return False
+        b = sub[:, :, 0].astype(np.int16)
+        g = sub[:, :, 1].astype(np.int16)
+        r = sub[:, :, 2].astype(np.int16)
+        blue_frac = float(((b - np.maximum(g, r)) > 30).mean())
+        return blue_frac <= 0.62
+
+    @staticmethod
+    def _trim_box(img, box):
+        """按候选框右/下边缘的背景色，去掉外框/发光/圆角，只留下屏幕内容。"""
+        import numpy as np
+
+        h, w = img.shape[:2]
+        x, y, cw, ch = box
+        if cw <= 40 or ch <= 80:
+            return None
+        sub = img[y : y + ch, x : x + cw].astype(np.int16)
+        sh, sw = sub.shape[:2]
+        bg = np.median(
+            np.concatenate([sub[:, max(0, sw - 4) :].reshape(-1, 3), sub[max(0, sh - 4) :].reshape(-1, 3)]),
+            axis=0,
+        )
+        diff = np.abs(sub - bg).sum(axis=2) > 40
+        ys = np.where(diff.mean(axis=1) > 0.6)[0]
+        xs = np.where(diff.mean(axis=0) > 0.4)[0]
+        if len(ys) < sh * 0.5 or len(xs) < sw * 0.5:
+            return None
+        rx0, rx1 = int(xs[0]), int(xs[-1]) + 1
+        ry0, ry1 = int(ys[0]), int(ys[-1]) + 1
+        rw, rh = rx1 - rx0, ry1 - ry0
+        ratio = rw / max(1, rh)
+        if not (0.425 <= ratio <= 0.505) or rw * rh < cw * ch * 0.55:
+            return None
+        nx, ny = x + rx0, y + ry0
+        if nx < 0 or ny < 0 or nx + rw > w or ny + rh > h:
+            return None
+        return (int(nx), int(ny), int(rw), int(rh))
 
     @staticmethod
     def _detect_phone(img) -> tuple[int, int, int, int] | None:
-        """在窗口画面里找手机屏幕矩形（竖屏长条，深色/浅色界面都适用）。"""
+        """在窗口画面里找 iPhone 屏幕矩形。
+
+        1) 边缘轮廓候选（高长条，宽高比 0.35~0.60）；
+        2) 每个候选按比例/细节过滤蓝底占位；
+        3) 先按背景色去外框精修（比例需接近 iPhone 的 0.46），否则候选本身满足比例也可用。
+        """
         try:
             import cv2
             import numpy as np
@@ -151,73 +215,53 @@ class WindowCapture:
             return None
         h, w = img.shape[:2]
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        best = None
-        edges = cv2.Canny(gray, 30, 90)
+        edges = cv2.Canny(gray, 25, 85)
         edges = cv2.dilate(edges, np.ones((3, 3), np.uint8), iterations=1)
         contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+        cands = []
         for c in contours:
             x, y, cw, ch = cv2.boundingRect(c)
-            if ch < h * 0.35 or cw < 120 or cw * ch < h * w * 0.06:
+            if ch < h * 0.35 or cw < 120 or cw * ch < h * w * 0.05:
                 continue
             ratio = cw / max(1, ch)
-            if ratio < 0.35 or ratio > 0.62:
+            if not (0.35 <= ratio <= 0.60):
                 continue
-            if best is None or cw * ch > best[4]:
-                best = (x, y, cw, ch, cw * ch)
-        if best is None:
-            hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-            mask = ((hsv[:, :, 2] > 90) & (hsv[:, :, 1] > 35)).astype(np.uint8) * 255
-            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8), iterations=2)
-            n, _labels, stats, _cents = cv2.connectedComponentsWithStats(mask, 8)
-            for i in range(1, n):
-                x, y, cw, ch, area = (int(stats[i, k]) for k in range(5))
-                if ch < h * 0.45 or cw < 80 or area < h * w * 0.08:
-                    continue
-                ratio = cw / max(1, ch)
-                if ratio < 0.30 or ratio > 0.70:
-                    continue
-                if best is None or area > best[4]:
-                    best = (x, y, cw, ch, area)
+            sub = img[y : y + ch, x : x + cw]
+            if not WindowCapture._looks_like_screen(sub):
+                continue
+            cands.append((cw * ch, int(x), int(y), int(cw), int(ch), ratio))
+        cands.sort(key=lambda c: c[0], reverse=True)
+        for _area, x, y, cw, ch, ratio in cands[:6]:
+            trimmed = WindowCapture._trim_box(img, (x, y, cw, ch))
+            if trimmed is not None:
+                tx, ty, tw, th = trimmed
+                if WindowCapture._looks_like_screen(img[ty : ty + th, tx : tx + tw]):
+                    return trimmed
+            if 0.425 <= ratio <= 0.505:
+                return (x, y, cw, ch)
+        # 兜底：亮色块（浅色界面 / 边缘弱时）
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+        mask = ((hsv[:, :, 2] > 90) & (hsv[:, :, 1] > 35)).astype(np.uint8) * 255
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8), iterations=2)
+        n, _labels, stats, _cents = cv2.connectedComponentsWithStats(mask, 8)
+        best = None
+        for i in range(1, n):
+            x, y, cw, ch, area = (int(stats[i, k]) for k in range(5))
+            if ch < h * 0.45 or cw < 80 or area < h * w * 0.08:
+                continue
+            ratio = cw / max(1, ch)
+            if ratio < 0.30 or ratio > 0.70:
+                continue
+            sub = img[y : y + ch, x : x + cw]
+            if not WindowCapture._looks_like_screen(sub):
+                continue
+            if best is None or area > best[4]:
+                best = (x, y, cw, ch, area)
         if best is None:
             return None
         x, y, cw, ch = best[:4]
-        sub_c = img[y : y + ch, x : x + cw]
-        sub = gray[y : y + ch, x : x + cw]
-        if sub.size == 0:
-            return None
-        b = sub_c[:, :, 0].astype(np.int16)
-        g = sub_c[:, :, 1].astype(np.int16)
-        r = sub_c[:, :, 2].astype(np.int16)
-        blue_frac = float(((b - np.maximum(g, r)) > 30).mean())
-        if blue_frac > 0.45:
-            return None
-        if float(sub.std()) < 8.0:
-            return None
         mx, my = int(cw * 0.01), int(ch * 0.01)
-        x, y, cw, ch = x + mx, y + my, max(1, cw - 2 * mx), max(1, ch - 2 * my)
-
-        # 精修：去掉外框/边框/工具栏，只留真正的屏幕内容
-        ox, oy = max(0, x - mx), max(0, y - my)
-        sub_full = img[oy : min(h, y + ch + my), ox : min(w, x + cw + mx)].astype(np.int16)
-        sh, sw = sub_full.shape[:2]
-        if sh > 80 and sw > 40:
-            bg = np.median(
-                np.concatenate(
-                    [sub_full[:, max(0, sw - 4) :].reshape(-1, 3), sub_full[max(0, sh - 4) :].reshape(-1, 3)]
-                ),
-                axis=0,
-            )
-            diff = np.abs(sub_full - bg).sum(axis=2) > 40
-            ys = np.where(diff.mean(axis=1) > 0.6)[0]
-            xs = np.where(diff.mean(axis=0) > 0.4)[0]
-            if len(ys) > 60 and len(xs) > 30:
-                rx0, rx1 = int(xs[0]), int(xs[-1]) + 1
-                ry0, ry1 = int(ys[0]), int(ys[-1]) + 1
-                rw, rh = rx1 - rx0, ry1 - ry0
-                ratio2 = rw / max(1, rh)
-                if rw >= cw * 0.6 and rh >= ch * 0.6 and 0.40 <= ratio2 <= 0.52:
-                    return (ox + rx0, oy + ry0, rw, rh)
-        return (x, y, cw, ch)
+        return (x + mx, y + my, max(1, cw - 2 * mx), max(1, ch - 2 * my))
 
     # ---------------------------------------------------------------- process
     def _process(self, buf) -> None:
@@ -371,12 +415,17 @@ class WindowCapture:
                 time.sleep(1.0)
                 continue
             started = time.time()
+            start_size = self._window_size(hwnd)
             reason = ""
             while not self._stop.is_set():
                 time.sleep(0.3)
                 hwnd = self._find()
                 if not hwnd:
                     reason = "closed"
+                    break
+                if self._window_size(hwnd) != start_size:
+                    # 用户拖动/缩放了 Mirrorfox 窗口：重建 WGC 会话以拿到新尺寸画面
+                    reason = "resized"
                     break
                 if self._is_minimized(hwnd):
                     self._ensure_restored()
@@ -395,6 +444,10 @@ class WindowCapture:
                 pass
             if self._stop.is_set():
                 break
+            if reason == "resized":
+                log.info("窗口尺寸变化，重建画面采集…")
+                time.sleep(0.2)
+                continue
             if reason == "closed":
                 self.error = f"窗口「{self.title}」已关闭"
                 log.warn(self.error + "，等待重新打开…")

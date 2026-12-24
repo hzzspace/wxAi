@@ -1,4 +1,10 @@
-"""指针校准：像素坐标 ↔ 从归位点出发的鼠标计数；含自动校准（4~5 点红点采样）。"""
+"""指针校准：像素坐标 ↔ 从右上角归位点出发的鼠标计数；含自动校准（红点采样）。
+
+指针移动特性（实测 379×821 画面）：
+- `home` 把指针推到右上角固定位置（≈ (w-16, 18)）；
+- `move_slow(step=16, delay=8)` 近似线性：约 0.93 像素/计数，适合定位与闭环修正；
+- 小步校正（单次 ≤ 40 计数）误差 1~3px。
+"""
 
 from __future__ import annotations
 
@@ -14,6 +20,8 @@ from . import cursor
 log = logging.getLogger("aibot.calib")
 
 AUTO_PREFIX = "auto_"
+FAST_STEP = 16
+FAST_DELAY = 8
 
 
 @dataclass
@@ -73,7 +81,7 @@ class Calib:
         return a
 
     def ready(self) -> bool:
-        return len(self.anchors) >= 1
+        return len(self.anchors) >= 2
 
     @staticmethod
     def _interp(points: list[tuple[float, float]], value: float) -> float | None:
@@ -120,18 +128,28 @@ class Calib:
 
 
 # --------------------------------------------------------------------------- 自动校准
-def _detect_cursor(link, hub, hint: tuple[float, float] | None, tries: int = 10) -> dict | None:
-    for _ in range(tries):
-        time.sleep(0.16)
-        jpeg, _meta = hub.latest()
-        got = cursor.detect(jpeg, hint)
+def _cursor_at(link: Any, hub: Any, hint: tuple[float, float] | None, settle: float = 0.34, timeout: float = 1.0) -> dict | None:
+    """等待 HID 生效并取稳定后的红点位置。"""
+    time.sleep(settle)
+    t0 = time.time()
+    last = None
+    same = 0
+    while time.time() - t0 < timeout:
+        got = cursor.detect(hub.latest_jpeg(), hint)
+        if got:
+            p = (got["x"], got["y"])
+            if last is not None and abs(p[0] - last[0]) <= 1 and abs(p[1] - last[1]) <= 1:
+                same += 1
+                if same >= 2:
+                    return got
+            else:
+                same = 0
+            last = p
+        time.sleep(0.06)
+    if last is not None:
+        got = cursor.detect(hub.latest_jpeg(), hint)
         if got:
             return got
-        try:
-            link.move_rel(1, 0)
-            link.move_rel(-1, 0)
-        except Exception:  # noqa: BLE001
-            pass
     return None
 
 
@@ -140,9 +158,8 @@ def auto_calibrate(
     hub: Any,
     calib_path: Path,
     mod_log: Any = None,
-    moves: tuple[tuple[int, int], ...] = ((-320, 0), (-320, 520), (300, 520), (0, 260)),
 ) -> dict:
-    """home + 单方向移动采样，把 auto_tr/tl/bl/br/mr 锚点写入 calib.json。"""
+    """home → 单轴采样 5 点（右上/左上/右上偏下/中下/右下）→ 写 auto_* 锚点。"""
     mlog = mod_log
     if mlog is not None:
         mlog.step("开始自动校准：归位到右上角…")
@@ -154,73 +171,56 @@ def auto_calibrate(
         link.home()
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": f"ESP32 home 失败：{exc}"}
-    p0 = _detect_cursor(link, hub, (w - 30, 25))
+    p0 = _cursor_at(link, hub, (w - 30, 25), settle=0.30)
     if p0 is None:
-        return {"ok": False, "error": "home 后没找到红色指针（手机是否锁屏/指针已隐藏？）"}
+        return {"ok": False, "error": "home 后没找到红色指针（手机锁屏/指针隐藏/ESP32 未连）"}
+    if p0["x"] < w * 0.75 or p0["y"] > h * 0.15:
+        return {"ok": False, "error": f"home 后指针位置异常 ({p0['x']},{p0['y']})，期望在右上角"}
 
-    points: list[tuple[int, int, dict]] = [(0, 0, p0)]
-    hints = [
-        (30, 30),
-        (30, max(30, h - 140)),
-        (w - 30, max(30, h - 140)),
-        (w - 30, h // 2),
+    # 单轴采样，线性映射更干净（避免斜向移动的加速度交叉耦合）
+    samples = [
+        (-180, 0, "左中上", "auto_x1"),
+        (-330, 0, "左上角", "auto_x2"),
+        (0, 180, "右中上", "auto_y1"),
+        (0, 360, "右中", "auto_y2"),
+        (0, 520, "右下", "auto_y3"),
     ]
-    labels = ["左上", "左下", "右下", "右中"]
-    for idx, ((dx, dy), hint) in enumerate(zip(moves, hints)):
+    anchors: list[tuple[str, int, int, int, int]] = [("auto_tr", p0["x"], p0["y"], 0, 0)]
+    for dx, dy, label, name in samples:
         try:
             link.home()
-            link.move_slow(dx, dy, step=64, delay_ms=4)
+            time.sleep(0.12)
+            link.move_slow(dx, dy, step=FAST_STEP, delay_ms=FAST_DELAY)
         except Exception as exc:  # noqa: BLE001
             if mlog:
-                mlog.warn(f"校准采样 {labels[idx]} 失败：{exc}")
+                mlog.warn(f"校准采样「{label}」移动失败：{exc}")
             continue
-        got = _detect_cursor(link, hub, hint)
-        if got:
-            points.append((dx, dy, got))
+        pred_x = max(24, min(w - 24, int(p0["x"] + 0.93 * dx)))
+        pred_y = max(24, min(h - 24, int(p0["y"] + 0.93 * dy)))
+        got = _cursor_at(link, hub, (pred_x, pred_y))
+        if got is None:
             if mlog:
-                mlog.info(f"采样 {labels[idx]}：像素({got['x']},{got['y']}) ← 计数({dx},{dy})")
-        else:
-            if mlog:
-                mlog.warn(f"采样 {labels[idx]} 未找到红点")
-
-    by_vec = {(dx, dy): p for dx, dy, p in points}
-    left = by_vec.get((-320, 0))
-    bottom = by_vec.get((-320, 520))
-    snapped: list[tuple[int, int, dict]] = []
-    for dx, dy, p in points:
-        if left is not None and abs(p["x"] - left["x"]) <= 15:
-            dx = -320
-        elif abs(p["x"] - p0["x"]) <= 15:
-            dx = 0
-        if bottom is not None and abs(p["y"] - bottom["y"]) <= 15:
-            dy = 520
-        elif abs(p["y"] - p0["y"]) <= 15:
-            dy = 0
-        snapped.append((dx, dy, p))
-
-    unique: list[tuple[int, int, dict]] = []
-    for cdx, cdy, p in snapped:
-        if any(abs(p["x"] - q["x"]) < 6 and abs(p["y"] - q["y"]) < 6 for _, _, q in unique):
+                mlog.warn(f"采样「{label}」未识别到指针")
             continue
-        unique.append((cdx, cdy, p))
-    xs = [p["x"] for _, _, p in unique]
-    ys = [p["y"] for _, _, p in unique]
-    if len(unique) < 3 or (max(xs) - min(xs)) < w * 0.15 or (max(ys) - min(ys)) < h * 0.15:
+        if abs(got["x"] - pred_x) > w * 0.30 or abs(got["y"] - pred_y) > h * 0.30:
+            if mlog:
+                mlog.warn(f"采样「{label}」位置异常 ({got['x']},{got['y']})，期望≈({pred_x},{pred_y})")
+            continue
+        anchors.append((name, got["x"], got["y"], dx, dy))
+        if mlog:
+            mlog.info(f"采样 {label}：像素({got['x']},{got['y']}) ← 计数({dx},{dy})")
+
+    if len(anchors) < 4:
         try:
             link.home()
         except Exception:  # noqa: BLE001
             pass
-        return {
-            "ok": False,
-            "error": f"指针检测点不足（{len(unique)} 个，跨度 {max(xs) - min(xs)}x{max(ys) - min(ys)}）",
-        }
+        return {"ok": False, "error": f"有效采样点不足（{len(anchors)} 个）"}
 
     calib = Calib.load(calib_path)
-    names = ["auto_tr", "auto_tl", "auto_bl", "auto_br", "auto_mr"]
     calib.anchors = [a for a in calib.anchors if not a.name.startswith(AUTO_PREFIX)]
-    for i, (cdx, cdy, p) in enumerate(unique):
-        name = names[i] if i < len(names) else f"{AUTO_PREFIX}{i}"
-        calib.anchors.append(Anchor(name, int(p["x"]), int(p["y"]), int(cdx), int(cdy)))
+    for name, px, py, dx, dy in anchors:
+        calib.anchors.append(Anchor(name, int(px), int(py), int(dx), int(dy)))
     calib.width = w
     calib.height = h
     calib.save()
@@ -229,11 +229,15 @@ def auto_calibrate(
     except Exception:  # noqa: BLE001
         pass
     if mlog:
-        mlog.ok(f"自动校准完成：{len(unique)} 点，基准 {w}×{h}，已保存")
+        mlog.ok(f"自动校准完成：{len(anchors)} 点，基准 {w}×{h}，已保存")
     return {
         "ok": True,
-        "points": len(unique),
+        "points": len(anchors),
         "width": w,
         "height": h,
-        "anchors": [{"name": a.name, "px": a.px, "py": a.py, "dx": a.dx, "dy": a.dy} for a in calib.anchors if a.name.startswith(AUTO_PREFIX)],
+        "anchors": [
+            {"name": a.name, "px": a.px, "py": a.py, "dx": a.dx, "dy": a.dy}
+            for a in calib.anchors
+            if a.name.startswith(AUTO_PREFIX)
+        ],
     }

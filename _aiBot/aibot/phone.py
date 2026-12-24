@@ -181,25 +181,39 @@ class Phone:
         except Exception:  # noqa: BLE001
             return False
 
-    def to_list(self, max_tries: int = 2) -> bool:
+    def to_list(self, max_tries: int = 3) -> bool:
         try:
             if self.is_list_page():
                 return True
         except Exception:  # noqa: BLE001
             return False
-        for _ in range(max_tries):
+        for attempt in range(max(1, max_tries)):
             try:
                 f = self.frame()
+                cancel = None
+                try:
+                    rows = self._region_pairs(f, 0.02, 0.17)
+                    cancel = next((r for t, r in rows if "取消" in t.strip() and len(t.strip()) <= 4), None)
+                except Exception:  # noqa: BLE001
+                    cancel = None
                 seq = self.hub.seq()
-                self.tap_px_verified(int(f.width * 0.07), int(f.height * 0.075))
+                if cancel is not None:
+                    # 搜索页：点右上角「取消」
+                    self.tap_px_verified(cancel.cx, cancel.cy)
+                elif attempt == 0:
+                    # 聊天页：左上角返回 <
+                    self.tap_px_verified(int(f.width * 0.07), int(f.height * 0.075))
+                else:
+                    # 搜索页左上角返回箭头
+                    self.tap_px_verified(int(f.width * 0.05), int(f.height * 0.093))
                 time.sleep(self._ms("after_back_ms", 450))
-                if self.is_list_page(self.fresh_frame(seq, 0.8)):
+                if self.is_list_page(self.fresh_frame(seq, 0.9)):
                     self._title = "微信"
                     self._title_at = time.time()
                     return True
             except Exception as exc:  # noqa: BLE001
                 self.log.debug(f"返回列表失败：{exc}")
-                break
+                time.sleep(0.25)
         return False
 
     # ------------------------------------------------------------------ calib
@@ -252,32 +266,46 @@ class Phone:
         return int(round(px)), int(round(py))
 
     def _move_counts(self, dx: int, dy: int, step: int = 0) -> None:
-        self.link.move_slow(int(dx), int(dy), step=step or 64, delay_ms=4)
+        # 小步慢速（16 计数 / 8ms）在 iOS 上近似线性（≈0.93 像素/计数），不会因高速触发乱飘
+        self.link.move_slow(int(dx), int(dy), step=step or 16, delay_ms=8)
 
     def move_to_px(self, px: float, py: float) -> bool:
         got = self.calib().counts_for(*self.scaled_px(None, px, py))
         if not got:
             return False
         self.link.home()
+        time.sleep(0.12)
         self._move_counts(got[0], got[1])
+        time.sleep(0.22)
         return True
 
-    def _cursor_at(self, hint: tuple[float, float], after_seq: int | None = None, tries: int = 5) -> tuple[int, int] | None:
-        if after_seq is not None:
-            self.hub.wait_new(after_seq, timeout=0.22)
-        else:
-            time.sleep(0.06)
+    def _cursor_at(self, hint: tuple[float, float], settle: float = 0.24, tries: int = 12) -> tuple[int, int] | None:
+        """等指针停稳并识别红点：连续两帧位置一致才返回。"""
+        time.sleep(settle)
+        last = None
+        same = 0
+        found = None
         for _ in range(tries):
             got = cursor.detect(self.hub.latest_jpeg(), hint)
             if got:
-                return int(got["x"]), int(got["y"])
-            time.sleep(0.05)
-        return None
+                p = (int(got["x"]), int(got["y"]))
+                found = p
+                if last is not None and abs(p[0] - last[0]) <= 1 and abs(p[1] - last[1]) <= 1:
+                    same += 1
+                    if same >= 2:
+                        return p
+                else:
+                    same = 0
+                last = p
+            time.sleep(0.06)
+        return found
 
     def _tap_counts(self, dx: int, dy: int) -> None:
         self.link.home()
+        time.sleep(0.12)
         if dx or dy:
             self._move_counts(dx, dy)
+        time.sleep(0.22)
         self.link.click()
 
     def tap_px(self, px: float, py: float) -> bool:
@@ -287,20 +315,18 @@ class Phone:
         self._tap_counts(got[0], got[1])
         return True
 
-    def tap_px_verified(self, px: float, py: float, tol: int = 8) -> bool:
-        """闭环点按：home → 按映射走 → 识别红点修正 1~2 次 → 点击。"""
+    def _closed_loop_move(self, fx: int, fy: int, cx: int, cy: int, tol: int = 9, max_iter: int = 3, settle: float = 0.26):
+        """按校准映射走到目标像素，并用红点位置闭环修正；返回 (是否可信, 指针位置)。"""
         f = self.frame()
-        fx, fy = int(px), int(py)
-        cx, cy = self.scaled_px(f, fx, fy)
         got = self.calib().counts_for(cx, cy)
         if not got:
-            return False
+            return False, None
         sx, sy = self._pixel_scale()
         self.link.home()
+        time.sleep(0.12)
         self._move_counts(got[0], got[1])
-        time.sleep(0.10)
-        cur = self._cursor_at((fx, fy), self.hub.seq())
-        for _ in range(2):
+        cur = self._cursor_at((fx, fy), settle=settle)
+        for _ in range(max_iter):
             if cur is None:
                 break
             ccx, ccy = self.scaled_px(f, cur[0], cur[1])
@@ -308,32 +334,38 @@ class Phone:
             if abs(ex) <= tol and abs(ey) <= tol:
                 break
             cdx, cdy = int(round(ex * sx)), int(round(ey * sy))
-            if abs(cdx) < 2 and abs(cdy) < 2:
+            if abs(cdx) < 1 and abs(cdy) < 1:
                 break
-            self._move_counts(cdx, cdy, step=48)
-            time.sleep(0.10)
-            cur = self._cursor_at((fx, fy), self.hub.seq()) or cur
-        self.link.click()
-        return True
+            cdx = max(-120, min(120, cdx))
+            cdy = max(-120, min(120, cdy))
+            self._move_counts(cdx, cdy)
+            cur = self._cursor_at((fx, fy), settle=settle)
+        if cur is None:
+            return True, None
+        ccx, ccy = self.scaled_px(f, cur[0], cur[1])
+        if abs(cx - ccx) > 42 or abs(cy - ccy) > 42:
+            self.log.warn(f"闭环落点偏差过大：目标({cx},{cy}) 实际({ccx},{ccy})，放弃点击")
+            return False, cur
+        return True, cur
 
-    def press_px_verified(self, px: float, py: float, hold_ms: int = 900, tol: int = 8) -> bool:
+    def tap_px_verified(self, px: float, py: float, tol: int = 9) -> bool:
+        """闭环点按：home → 校准映射走 → 红点修正 1~3 次 → 点击。"""
         f = self.frame()
         fx, fy = int(px), int(py)
         cx, cy = self.scaled_px(f, fx, fy)
-        got = self.calib().counts_for(cx, cy)
-        if not got:
+        ok, _cur = self._closed_loop_move(fx, fy, cx, cy, tol=tol)
+        if not ok:
             return False
-        self.link.home()
-        self._move_counts(got[0], got[1])
-        time.sleep(0.10)
-        cur = self._cursor_at((fx, fy), self.hub.seq())
-        if cur is not None:
-            ccx, ccy = self.scaled_px(f, cur[0], cur[1])
-            ex, ey = cx - ccx, cy - ccy
-            if abs(ex) > tol or abs(ey) > tol:
-                sx, sy = self._pixel_scale()
-                self._move_counts(int(round(ex * sx)), int(round(ey * sy)), step=48)
-                time.sleep(0.10)
+        self.link.click()
+        return True
+
+    def press_px_verified(self, px: float, py: float, hold_ms: int = 900, tol: int = 9) -> bool:
+        f = self.frame()
+        fx, fy = int(px), int(py)
+        cx, cy = self.scaled_px(f, fx, fy)
+        ok, _cur = self._closed_loop_move(fx, fy, cx, cy, tol=tol)
+        if not ok:
+            return False
         self.link.press(hold_ms=hold_ms)
         return True
 
@@ -465,10 +497,11 @@ class Phone:
                 t = text.strip()
                 if name not in t or len(t) > 32:
                     continue
+                gap_limit = max(42, int(rect.h * 2.6))
                 below = [
                     tt.strip()
                     for tt, rr in rows
-                    if 0 <= rr.y - (rect.y + rect.h) <= 95 and tt.strip()
+                    if 0 <= rr.y - (rect.y + rect.h) <= gap_limit and tt.strip()
                 ]
                 preview = " ".join(below[:3])
                 norm = preview.replace("＠", "@")
@@ -478,7 +511,11 @@ class Phone:
                     if tr and (tr in norm or tr.replace("@", "＠") in preview):
                         trigger = tr
                         break
-                if not trigger and not at_marker:
+                # requireAt 群必须以「有人@我」未读标记为准（避免旧消息预览含 @胡了 被误触发）
+                if bool(g.get("requireAt", True)):
+                    if not at_marker:
+                        continue
+                elif not (trigger or at_marker):
                     continue
                 body = re.sub(r"^[\[\(【]?\s*有人@我\s*[\]\)】]?", "", norm).strip()
                 sender = ""
@@ -545,14 +582,24 @@ class Phone:
 
     def _back_from_search(self) -> None:
         try:
-            f = self.frame()
-            seq = self.hub.seq()
-            self.tap_px_verified(int(f.width * 0.07), int(f.height * 0.075))
-            time.sleep(0.4)
-            if not self.is_list_page(self.fresh_frame(seq, 0.6)):
-                # 再点一次返回
-                self.tap_px_verified(int(f.width * 0.07), int(f.height * 0.075))
-                time.sleep(0.35)
+            for _ in range(2):
+                f = self.frame()
+                if self.is_list_page(f):
+                    return
+                cancel = None
+                try:
+                    rows = self._region_pairs(f, 0.02, 0.17)
+                    cancel = next((r for t, r in rows if "取消" in t.strip() and len(t.strip()) <= 4), None)
+                except Exception:  # noqa: BLE001
+                    cancel = None
+                seq = self.hub.seq()
+                if cancel is not None:
+                    self.tap_px_verified(cancel.cx, cancel.cy)
+                else:
+                    self.tap_px_verified(int(f.width * 0.05), int(f.height * 0.093))
+                time.sleep(0.4)
+                if self.is_list_page(self.fresh_frame(seq, 0.7)):
+                    return
         except Exception:  # noqa: BLE001
             pass
 

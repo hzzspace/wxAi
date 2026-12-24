@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 
 from .logs import get_log
@@ -57,17 +58,18 @@ class Automation:
         for ln in reversed(lines):
             if ln.is_self:
                 continue
-            norm = ln.text.replace("＠", "@")
-            hit = any(t and (t in norm or t.replace("@", "＠") in ln.text) for t in triggers)
+            norm = re.sub(r"\s+", "", ln.text).replace("＠", "@")
+            hit = any(t and re.sub(r"\s+", "", t) in norm for t in triggers)
             if not hit:
                 continue
             cands.append(ln)
         if not cands:
             return None
         if sender_want:
+            want_norm = re.sub(r"\s+", "", sender_want)
             for ln in cands:
-                ls = (ln.sender or "").strip()
-                if ls and (sender_want in ls or ls in sender_want):
+                ls_norm = re.sub(r"\s+", "", (ln.sender or "").strip())
+                if ls_norm and (want_norm in ls_norm or ls_norm in want_norm):
                     return ln
             # 发送人标签没识别到：优先无标签的候选，否则用最新的触发消息
             for ln in cands:

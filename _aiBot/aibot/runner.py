@@ -165,6 +165,28 @@ class Runner:
             self.log.warn(f"急停：已暂停巡检（释放按键未执行：{err or '串口未连接'}）")
         return {"released": released, "error": err}
 
+    def pointer_test(self, x: int, y: int, click: bool = False) -> dict:
+        """调试：闭环移动到 (x,y)（当前帧像素），可选点击；返回实际落点。"""
+        with self.op_lock:
+            try:
+                if not self.link.connected:
+                    raise SerialLinkError("ESP32 串口未连接")
+                if not self.phone.ensure_pointer():
+                    raise PhoneError("未校准且自动校准失败")
+                f = self.phone.frame()
+                cx, cy = self.phone.scaled_px(f, int(x), int(y))
+                ok, cur = self.phone._closed_loop_move(int(x), int(y), int(cx), int(cy), tol=8, max_iter=4)
+                if ok and click:
+                    self.link.click()
+                return {
+                    "ok": ok,
+                    "target": [int(x), int(y)],
+                    "cursor": [int(cur[0]), int(cur[1])] if cur else None,
+                    "clicked": bool(ok and click),
+                }
+            except Exception as exc:  # noqa: BLE001
+                return {"ok": False, "error": str(exc)}
+
     def calibrate(self) -> dict:
         was_paused = self.patrol.paused
         self.patrol.pause()

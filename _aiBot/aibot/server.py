@@ -88,6 +88,13 @@ def create_app(base_dir: Path = BASE_DIR) -> FastAPI:
         res = await asyncio.to_thread(runner.emergency_stop)
         return {"code": 0, "data": res}
 
+    @app.post("/api/console/pointer/test")
+    async def console_pointer_test(body: dict = Body(default={}), dep=Depends(local_only)):
+        res = await asyncio.to_thread(
+            runner.pointer_test, int(body.get("x") or 0), int(body.get("y") or 0), bool(body.get("click"))
+        )
+        return {"code": 0 if res.get("ok") else 1, "data": res}
+
     @app.post("/api/console/calibrate")
     async def console_calibrate(dep=Depends(local_only)):
         res = await asyncio.to_thread(runner.calibrate)
