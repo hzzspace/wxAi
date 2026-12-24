@@ -113,3 +113,5 @@ Shared/                  App Group 配置、协议、WebSocket 客户端
 - `wxAiBroadcast/SampleHandler.swift`：抓屏发帧
 - `wxAiKeyboard/KeyboardViewController.swift`：键盘注入
 - `.github/workflows/ios-build.yml`：GitHub Actions 构建 unsigned IPA
+
+<!-- rebuild trigger 2026-12-24: default port 8118 -->
