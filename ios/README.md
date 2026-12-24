@@ -14,7 +14,7 @@
 ## 0.5.2 更新
 
 - 概览页重做：真实扩展状态、PC 往返延迟、排队延迟、实测帧率、画质、流量、四步链路自检、可操作的问题提示。
-- 自动发现 PC：设置页扫描 /24 网段的 8000 端口，不需要手抄 IP。
+- 自动发现 PC：设置页扫描 /24 网段的 8118 端口，不需要手抄 IP。
 - 广播扩展：回执只统计不阻塞（避免回执异常时卡成 0.6fps）、H.264 时间戳改为 epoch、状态写入限频 2 次/秒。
 - H.264 自动协商：扩展连接时发 `hello`，服务端自动切 H.264；不支持时回退 JPEG。
 - 画质预设：流畅 / 均衡 / 清晰，直接从手机下发到 PC 再热更新扩展。
@@ -31,7 +31,7 @@ Shared/                  App Group 配置、协议、WebSocket 客户端
 ```
 
 - App Group：`group.com.wxai.bridge`
-- 默认 PC：`ws://192.168.1.2:8000`
+- 默认 PC：`ws://192.168.1.2:8118`
 - 帧端点：`/ws/ios/frame?token=wxai-local&device=iphone12`
 - 键盘端点：`/ws/ios/keyboard?token=wxai-local&device=iphone12`
 
@@ -51,7 +51,7 @@ Shared/                  App Group 配置、协议、WebSocket 客户端
 ### 1. 主 App
 
 - 填 PC IP：`192.168.1.2`
-- 端口：`8000`
+- 端口：`8118`
 - Token：`wxai-local`（与 PC 端 `WXAI_IOS_TOKEN` 一致）
 - 设置帧率、最大宽度、JPEG 质量、聊天区裁剪
 - 点「测试 PC 连接」
@@ -92,7 +92,7 @@ Shared/                  App Group 配置、协议、WebSocket 客户端
 
 **连接不上 PC**
 - iPhone 和 PC 同一局域网
-- PC 防火墙放行 `8000/tcp`
+- PC 防火墙放行 `8118/tcp`
 - 主 App 的「测试 PC 连接」先通过
 - 首次连接会弹「本地网络」权限，必须允许
 

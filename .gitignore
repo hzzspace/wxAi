@@ -45,3 +45,7 @@ Thumbs.db
 tmp-pair/
 
 agent-pc/runtime-test*.log
+
+# aiBot runtime data
+_aiBot/data/
+_aiBot/runtime/

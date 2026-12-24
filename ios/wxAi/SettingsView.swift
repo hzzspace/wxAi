@@ -80,7 +80,7 @@ struct SettingsView: View {
                 .fixedSize(horizontal: false, vertical: true)
             ActionButton(title: "重置为 WiFi 主机 \(SharedConfig.defaultHost)", icon: "wifi", tint: Brand.primary, filled: false) {
                 host = SharedConfig.defaultHost
-                port = 8000
+                port = 8118
                 message = "已切回 WiFi 主机：\(host):\(port)，正在验证…"
                 model.ping()
             }
@@ -171,7 +171,7 @@ struct SettingsView: View {
                     message = "已找到 PC：\(host):\(self.port)，正在验证…"
                     model.ping()
                 } else {
-                    message = "没找到。确认 PC 已启动、手机和 PC 连同一个 WiFi、防火墙放行 8000。"
+                    message = "没找到。确认 PC 已启动、手机和 PC 连同一个 WiFi、防火墙放行 8118。"
                 }
             }
         }

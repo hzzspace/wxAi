@@ -3,12 +3,12 @@ import Darwin
 
 /// 局域网自动发现 PC：
 /// 1. 取手机 Wi-Fi 的 IPv4 地址，推出 /24 网段；
-/// 2. 并发探测 `http://x.x.x.N:8000/api/v1/health`；
+/// 2. 并发探测 `http://x.x.x.N:8118/api/v1/health`；
 /// 3. 第一个返回 {"status":"ok"} 的就是 wxAi PC。
 ///
 /// 不用 UDP 广播：iOS 的广播/多播需要额外 entitlement，免费签名经常没有。
 enum LanDiscovery {
-    static func find(apiPort: Int = 8000, timeout: TimeInterval = 0.45,
+    static func find(apiPort: Int = 8118, timeout: TimeInterval = 0.45,
                      completion: @escaping (String?, Int?) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
             var hosts: [String] = []

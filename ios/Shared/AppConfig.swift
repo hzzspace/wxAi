@@ -7,7 +7,7 @@ enum SharedConfig {
     static let appGroup = "group.com.wxai.bridge"
 
     static let defaultHost = "192.168.1.2"
-    static let defaultPort = 8000
+    static let defaultPort = 8118
     static let defaultToken = "wxai-local"
     static let framePath = "/ws/ios/frame"
     static let keyboardPath = "/ws/ios/keyboard"

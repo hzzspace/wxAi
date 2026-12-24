@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>wxAi aiBot 控制台</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand"><span class="logo">wx</span>Ai <b>aiBot</b><span class="sub">iPhone 微信群智能客服</span></div>
+    <div id="pills" class="pills"></div>
+  </header>
+
+  <section class="toolbar">
+    <div class="btns">
+      <button id="btnStart" class="btn ok">▶ 开始巡检</button>
+      <button id="btnPause" class="btn warn">⏸ 暂停</button>
+      <button id="btnResume" class="btn ok">▶ 继续</button>
+      <button id="btnStop" class="btn danger">⛔ 急停 / 释放按键</button>
+      <button id="btnCalib" class="btn">🎯 自动校准</button>
+      <button id="btnTest" class="btn">🧪 测试入队</button>
+      <button id="btnClear" class="btn ghost">清空队列</button>
+      <button id="btnSettings" class="btn">⚙ 设置</button>
+      <button id="btnPreview" class="btn ghost">📱 预览：关</button>
+    </div>
+    <div id="currentTask" class="current">当前任务：—</div>
+  </section>
+
+  <main class="middle">
+    <aside id="side" class="hidden">
+      <div class="card preview-card">
+        <div class="card-title">手机画面 <span id="previewInfo" class="dim"></span></div>
+        <div class="preview-box"><img id="preview" alt="手机画面"></div>
+      </div>
+    </aside>
+    <section class="card queue-card">
+      <div class="card-title">巡检队列 <span id="queueStats" class="dim"></span></div>
+      <div id="queueList" class="queue-list"></div>
+    </section>
+  </main>
+
+  <section class="terminal-wrap">
+    <div class="term-bar">
+      <div class="chips" id="levelFilters">
+        <button data-lv="all" class="chip active">全部</button>
+        <button data-lv="info" class="chip">信息</button>
+        <button data-lv="ok" class="chip">成功</button>
+        <button data-lv="step" class="chip">步骤</button>
+        <button data-lv="warn" class="chip">警告</button>
+        <button data-lv="error" class="chip">错误</button>
+      </div>
+      <select id="moduleFilter" title="模块筛选"><option value="all">全部模块</option></select>
+      <input id="search" type="search" placeholder="搜索日志…" autocomplete="off">
+      <label class="mini"><input type="checkbox" id="autoScroll" checked> 自动滚动</label>
+      <button id="btnClearLogs" class="chip" title="只清空当前屏幕显示">清屏</button>
+      <span id="connState" class="conn">● 连接中…</span>
+    </div>
+    <div id="terminal" class="terminal"></div>
+  </section>
+
+  <!-- 设置弹窗 -->
+  <div id="settingsModal" class="modal hidden">
+    <div class="modal-box wide">
+      <div class="modal-head"><span>设置</span><button class="x" data-close="settingsModal">✕</button></div>
+      <div class="modal-body">
+        <div class="grid2">
+          <fieldset>
+            <legend>巡检与回复</legend>
+            <label>通用触发词（逗号分隔；群未单独设置触发词时使用）
+              <input id="cfgUniversal" placeholder="@胡了">
+            </label>
+            <label>回复模板
+              <input id="cfgAck" placeholder="{time} 收到">
+            </label>
+            <div class="row2">
+              <label>回复方式
+                <select id="cfgReplyStyle">
+                  <option value="quote">引用 + @（长按→引用→@）</option>
+                  <option value="at">仅 @ 发送者</option>
+                </select>
+              </label>
+              <label>进群方式
+                <select id="cfgEntryMode">
+                  <option value="auto">搜索直达（失败回退滚动）</option>
+                  <option value="scroll">列表滚动查找</option>
+                </select>
+              </label>
+            </div>
+            <div class="row3">
+              <label>全量巡检间隔(秒)<input id="cfgSweepSec" type="number" min="5" max="600"></label>
+              <label>顶部快扫间隔(秒)<input id="cfgTopSec" type="number" min="0.5" max="30" step="0.5"></label>
+              <label>最大翻页数<input id="cfgMaxPages" type="number" min="1" max="40"></label>
+            </div>
+            <div class="row3">
+              <label>每分钟上限<input id="cfgPerMin" type="number" min="1" max="120"></label>
+              <label>单群间隔(秒)<input id="cfgPerGroup" type="number" min="0" max="60"></label>
+              <label>连续失败暂停<input id="cfgFailStreak" type="number" min="1" max="20"></label>
+            </div>
+          </fieldset>
+          <fieldset>
+            <legend>设备与画面</legend>
+            <div class="row2">
+              <label>Mirrorfox 窗口标题<input id="cfgWindowTitle"></label>
+              <label>ESP32 串口（auto=自动）<input id="cfgSerialPort" placeholder="auto 或 COM5"></label>
+            </div>
+            <div class="row3">
+              <label>采集 fps<input id="cfgFps" type="number" min="5" max="60"></label>
+              <label>JPEG 质量<input id="cfgQuality" type="number" min="40" max="95"></label>
+              <label>端口（重启生效）<input id="cfgPort" type="number" min="1024" max="65535"></label>
+            </div>
+            <p class="hint">键盘扩展与 App 通过 WiFi 连接 PC，默认端口 8118；改了端口需要重启服务和 iOS 端设置。
+              画面走 USB（Mirrorfox 窗口，任意位置/大小、被遮挡也可），控制走 ESP32 串口，文字走 wxAi Keyboard 扩展。</p>
+          </fieldset>
+        </div>
+        <fieldset>
+          <legend>群白名单（只回复这些群；不符合触发词一律忽略）</legend>
+          <table class="groups-table">
+            <thead><tr><th>启用</th><th>群名</th><th>专属触发词（留空=通用）</th><th>需要 @</th><th>回复方式</th><th></th></tr></thead>
+            <tbody id="groupsBody"></tbody>
+          </table>
+          <button id="btnAddGroup" class="btn small">+ 添加群</button>
+        </fieldset>
+      </div>
+      <div class="modal-foot">
+        <button class="btn ghost" data-close="settingsModal">取消</button>
+        <button id="btnSaveSettings" class="btn ok">保存并生效</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 测试入队弹窗 -->
+  <div id="testModal" class="modal hidden">
+    <div class="modal-box">
+      <div class="modal-head"><span>测试入队（立即按真实流程处理一条）</span><button class="x" data-close="testModal">✕</button></div>
+      <div class="modal-body">
+        <label>群名<input id="testGroup" list="groupNames" placeholder="固件群"></label>
+        <datalist id="groupNames"></datalist>
+        <label>发送人昵称（用于 @，可留空）<input id="testSender" placeholder="张三"></label>
+        <label>消息内容（用于预览/定位）<input id="testText" placeholder="@胡了 测试"></label>
+        <p class="hint">如果是真机联调：先在群里发一条 <code>@胡了 测试</code>，这里填群名和发送人即可复测。</p>
+      </div>
+      <div class="modal-foot">
+        <button class="btn ghost" data-close="testModal">取消</button>
+        <button id="btnTestSubmit" class="btn ok">入队并处理</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

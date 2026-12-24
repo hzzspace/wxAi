@@ -61,7 +61,7 @@ struct DashboardView: View {
             return "在电脑上打开 Mirrorfox 并用 USB 连接；或在下方开启 WiFi 备用广播。"
         }
         if model.pcReachable == false {
-            return "手机和 PC 要连同一个 WiFi；在设置里确认 PC IP 是 192.168.1.2，端口 8000。"
+            return "手机和 PC 要连同一个 WiFi；在设置里确认 PC IP 是 192.168.1.2，端口 8118。"
         }
         return "正在连接 \(SharedConfig.host):\(SharedConfig.port)…"
     }
@@ -444,7 +444,7 @@ struct DashboardView: View {
                 out.append("广播扩展报错：\(model.ext.lastError)")
             }
             if model.ext.available && model.ext.active && !model.ext.ws {
-                out.append("广播在跑但 WebSocket 没连上：检查 PC 的 8000 端口是否被 Windows 防火墙拦住。")
+                out.append("广播在跑但 WebSocket 没连上：检查 PC 的 8118 端口是否被 Windows 防火墙拦住。")
             }
             if model.ext.available, model.ext.active, model.ext.frames > 0,
                let age = model.ext.frameAge, age > 10 {

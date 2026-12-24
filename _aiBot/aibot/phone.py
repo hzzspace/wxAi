@@ -1,0 +1,730 @@
+"""iPhone 高层操作：画面/OCR、页面判定、回列表、滚动、闭环点按/长按、进群（搜索/滚动）、键盘输入。"""
+
+from __future__ import annotations
+
+import re
+import time
+from pathlib import Path
+
+from . import cursor
+from .calib import Calib, auto_calibrate
+from .capture import WindowCapture  # noqa: F401  (保持导入顺序/类型提示)
+from .logs import get_log
+from .vision import (
+    ChatLine,
+    Frame,
+    OcrItem,
+    RapidOcrEngine,
+    Rect,
+    attach_sender_labels,
+    crop_frame,
+    frame_from_jpeg,
+    merge_bubbles,
+    rebuild_lines,
+    strip_noise,
+)
+
+AUTO_PREFIX = "auto_"
+
+
+class PhoneError(RuntimeError):
+    pass
+
+
+class Phone:
+    def __init__(self, runner):
+        self.runner = runner
+        self.cfg_store = runner.cfg_store
+        self.hub = runner.hub
+        self.link = runner.link
+        self.kb = runner.kb
+        self.groups = runner.groups
+        self.calib_path = runner.calib_path
+        self.log = get_log("手机")
+
+        self._frame: Frame | None = None
+        self._frame_seq = -1
+        self._ocr_engine: RapidOcrEngine | None = None
+        self._ocr_params: tuple | None = None
+        self._ocr_cache: dict[tuple, list[OcrItem]] = {}
+        self._calib: Calib | None = None
+        self._calib_mtime = -1.0
+        self._title = ""
+        self._title_at = 0.0
+        self._title_seq = -1
+        self._chat_sig = None
+        self._chat_cache: list[ChatLine] = []
+        self._scroll_mode = ""
+        self._scroll_speed = "wheel"
+        self.typed_partial = False
+
+    # ------------------------------------------------------------------ config
+    def _cfg(self, key: str, default=None):
+        try:
+            return self.cfg_store.get().get(key, default)
+        except Exception:  # noqa: BLE001
+            return default
+
+    def _ms(self, key: str, default_ms: int) -> float:
+        timing = self._cfg("timing", {}) or {}
+        try:
+            return max(0.0, float(timing.get(key, default_ms)) / 1000.0)
+        except (TypeError, ValueError):
+            return default_ms / 1000.0
+
+    def _device(self) -> str:
+        return str(self._cfg("device", "iphone12") or "iphone12")
+
+    # ------------------------------------------------------------------ frame
+    def frame(self) -> Frame:
+        jpeg, meta = self.hub.latest()
+        if not jpeg:
+            raise PhoneError("没有画面（Mirrorfox 未打开或未投屏）")
+        seq = int(meta.get("seq") or 0)
+        if self._frame is None or seq != self._frame_seq:
+            self._frame = frame_from_jpeg(jpeg, seq, float(meta.get("receivedAt") or time.time()))
+            self._frame_seq = seq
+            if len(self._ocr_cache) > 40:
+                self._ocr_cache.clear()
+        return self._frame
+
+    def fresh_frame(self, after_seq: int | None = None, timeout: float = 0.9) -> Frame:
+        base = self.hub.seq() if after_seq is None else int(after_seq)
+        jpeg, meta = self.hub.wait_new(base, timeout)
+        if not jpeg:
+            raise PhoneError("没有画面（Mirrorfox 未打开或未投屏）")
+        seq = int(meta.get("seq") or 0)
+        if self._frame is None or seq != self._frame_seq:
+            self._frame = frame_from_jpeg(jpeg, seq, float(meta.get("receivedAt") or time.time()))
+            self._frame_seq = seq
+        return self._frame
+
+    # ------------------------------------------------------------------ OCR
+    def _engine(self) -> RapidOcrEngine:
+        det = int(self._cfg("ocr_det_limit", 960) or 960)
+        conf = float(self._cfg("ocr_min_conf", 0.80) or 0.80)
+        if self._ocr_engine is None or self._ocr_params != (det, conf):
+            self._ocr_engine = RapidOcrEngine(det_limit=det, min_conf=conf)
+            self._ocr_params = (det, conf)
+            self._ocr_cache.clear()
+        return self._ocr_engine
+
+    def ocr_region(
+        self,
+        frame: Frame | None = None,
+        y0: float = 0.0,
+        y1: float = 1.0,
+        x0: float = 0.0,
+        x1: float = 1.0,
+        cache: bool = True,
+    ) -> list[OcrItem]:
+        f = frame or self.frame()
+        key = (f.seq, round(y0, 3), round(y1, 3), round(x0, 3), round(x1, 3))
+        if cache and key in self._ocr_cache:
+            return self._ocr_cache[key]
+        rx = int(f.width * x0)
+        ry = int(f.height * y0)
+        rw = max(1, int(f.width * (x1 - x0)))
+        rh = max(1, int(f.height * (y1 - y0)))
+        crop = crop_frame(f, Rect(rx, ry, rw, rh))
+        items = self._engine().read(crop)
+        out = [OcrItem(it.text, Rect(it.rect.x + rx, it.rect.y + ry, it.rect.w, it.rect.h), it.conf) for it in items]
+        if cache:
+            self._ocr_cache[key] = out
+        return out
+
+    def _region_pairs(self, frame: Frame | None, y0: float, y1: float, x0: float = 0.0, x1: float = 1.0):
+        return [(it.text, it.rect) for it in self.ocr_region(frame, y0, y1, x0, x1)]
+
+    def title_text(self, frame: Frame | None = None, force: bool = False) -> str:
+        f = frame or self.frame()
+        now = time.time()
+        if not force and self._title and now - self._title_at < 0.8:
+            return self._title
+        items = self.ocr_region(f, 0.032, 0.112, 0.16, 0.88)
+        text = " ".join(it.text for it in sorted(items, key=lambda i: (i.rect.y, i.rect.x)) if it.text).strip()
+        text = re.sub(r"\s+", " ", text)
+        if text or force:
+            self._title = text
+            self._title_at = now
+            self._title_seq = f.seq
+        return text or self._title
+
+    # ------------------------------------------------------------------ page
+    def _tab_is_wechat(self, frame: Frame | None = None) -> bool:
+        f = frame or self.frame()
+        try:
+            import cv2
+            import numpy as np
+
+            rect = Rect(int(f.width * 0.02), int(f.height * 0.90), max(1, int(f.width * 0.20)), max(1, f.height - int(f.height * 0.90)))
+            crop = crop_frame(f, rect)
+            arr = np.frombuffer(crop.bgra, dtype=np.uint8).reshape((crop.height, crop.width, 4))[:, :, :3]
+            hsv = cv2.cvtColor(arr, cv2.COLOR_BGR2HSV)
+            mask = cv2.inRange(hsv, (40, 80, 60), (90, 255, 255))
+            return int(cv2.countNonZero(mask)) >= 25
+        except Exception:  # noqa: BLE001
+            return False
+
+    def is_list_page(self, frame: Frame | None = None) -> bool:
+        f = frame or self.frame()
+        if self._tab_is_wechat(f):
+            return True
+        title = self.title_text(f, force=True) or ""
+        return "微信" in title or "WeChat" in title
+
+    def _tap_back(self, wait: float = 0.45) -> bool:
+        self.tap_px(self.frame().width * 0.07, self.frame().height * 0.075)
+        time.sleep(wait)
+        try:
+            return self.is_list_page(self.fresh_frame(self.hub.seq(), 0.7))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def to_list(self, max_tries: int = 2) -> bool:
+        try:
+            if self.is_list_page():
+                return True
+        except Exception:  # noqa: BLE001
+            return False
+        for _ in range(max_tries):
+            try:
+                f = self.frame()
+                seq = self.hub.seq()
+                self.tap_px_verified(int(f.width * 0.07), int(f.height * 0.075))
+                time.sleep(self._ms("after_back_ms", 450))
+                if self.is_list_page(self.fresh_frame(seq, 0.8)):
+                    self._title = "微信"
+                    self._title_at = time.time()
+                    return True
+            except Exception as exc:  # noqa: BLE001
+                self.log.debug(f"返回列表失败：{exc}")
+                break
+        return False
+
+    # ------------------------------------------------------------------ calib
+    def calib(self) -> Calib:
+        try:
+            mtime = Path(self.calib_path).stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        if self._calib is None or mtime != self._calib_mtime:
+            self._calib = Calib.load(self.calib_path)
+            self._calib_mtime = mtime
+        return self._calib
+
+    def invalidate_calib(self) -> None:
+        self._calib = None
+        self._calib_mtime = -1.0
+
+    def ensure_pointer(self) -> bool:
+        c = self.calib()
+        if c.anchors:
+            return True
+        self.log.info("尚无指针校准，开始自动校准…")
+        res = auto_calibrate(self.link, self.hub, self.calib_path, self.log)
+        if res.get("ok"):
+            self.invalidate_calib()
+            return bool(self.calib().anchors)
+        self.log.warn(f"自动校准失败：{res.get('error')}")
+        return False
+
+    def _pixel_scale(self) -> tuple[float, float]:
+        anchors = self.calib().anchors
+        if not anchors:
+            return (1.0, 1.0)
+        xs = sorted((a.px, a.dx) for a in anchors)
+        ys = sorted((a.py, a.dy) for a in anchors)
+        sx = (xs[-1][1] - xs[0][1]) / max(1.0, float(xs[-1][0] - xs[0][0]))
+        sy = (ys[-1][1] - ys[0][1]) / max(1.0, float(ys[-1][0] - ys[0][0]))
+        if abs(sx) < 0.05 or abs(sx) > 5:
+            sx = 1.0
+        if abs(sy) < 0.05 or abs(sy) > 5:
+            sy = 1.0
+        return sx, sy
+
+    def scaled_px(self, frame: Frame | None, px: float, py: float) -> tuple[int, int]:
+        c = self.calib()
+        f = frame or self.frame()
+        if c.width and c.height and f.width and f.height:
+            if abs(f.width - c.width) > 2 or abs(f.height - c.height) > 2:
+                return int(round(px * c.width / f.width)), int(round(py * c.height / f.height))
+        return int(round(px)), int(round(py))
+
+    def _move_counts(self, dx: int, dy: int, step: int = 0) -> None:
+        self.link.move_slow(int(dx), int(dy), step=step or 64, delay_ms=4)
+
+    def move_to_px(self, px: float, py: float) -> bool:
+        got = self.calib().counts_for(*self.scaled_px(None, px, py))
+        if not got:
+            return False
+        self.link.home()
+        self._move_counts(got[0], got[1])
+        return True
+
+    def _cursor_at(self, hint: tuple[float, float], after_seq: int | None = None, tries: int = 5) -> tuple[int, int] | None:
+        if after_seq is not None:
+            self.hub.wait_new(after_seq, timeout=0.22)
+        else:
+            time.sleep(0.06)
+        for _ in range(tries):
+            got = cursor.detect(self.hub.latest_jpeg(), hint)
+            if got:
+                return int(got["x"]), int(got["y"])
+            time.sleep(0.05)
+        return None
+
+    def _tap_counts(self, dx: int, dy: int) -> None:
+        self.link.home()
+        if dx or dy:
+            self._move_counts(dx, dy)
+        self.link.click()
+
+    def tap_px(self, px: float, py: float) -> bool:
+        got = self.calib().counts_for(*self.scaled_px(None, px, py))
+        if not got:
+            return False
+        self._tap_counts(got[0], got[1])
+        return True
+
+    def tap_px_verified(self, px: float, py: float, tol: int = 8) -> bool:
+        """闭环点按：home → 按映射走 → 识别红点修正 1~2 次 → 点击。"""
+        f = self.frame()
+        fx, fy = int(px), int(py)
+        cx, cy = self.scaled_px(f, fx, fy)
+        got = self.calib().counts_for(cx, cy)
+        if not got:
+            return False
+        sx, sy = self._pixel_scale()
+        self.link.home()
+        self._move_counts(got[0], got[1])
+        time.sleep(0.10)
+        cur = self._cursor_at((fx, fy), self.hub.seq())
+        for _ in range(2):
+            if cur is None:
+                break
+            ccx, ccy = self.scaled_px(f, cur[0], cur[1])
+            ex, ey = cx - ccx, cy - ccy
+            if abs(ex) <= tol and abs(ey) <= tol:
+                break
+            cdx, cdy = int(round(ex * sx)), int(round(ey * sy))
+            if abs(cdx) < 2 and abs(cdy) < 2:
+                break
+            self._move_counts(cdx, cdy, step=48)
+            time.sleep(0.10)
+            cur = self._cursor_at((fx, fy), self.hub.seq()) or cur
+        self.link.click()
+        return True
+
+    def press_px_verified(self, px: float, py: float, hold_ms: int = 900, tol: int = 8) -> bool:
+        f = self.frame()
+        fx, fy = int(px), int(py)
+        cx, cy = self.scaled_px(f, fx, fy)
+        got = self.calib().counts_for(cx, cy)
+        if not got:
+            return False
+        self.link.home()
+        self._move_counts(got[0], got[1])
+        time.sleep(0.10)
+        cur = self._cursor_at((fx, fy), self.hub.seq())
+        if cur is not None:
+            ccx, ccy = self.scaled_px(f, cur[0], cur[1])
+            ex, ey = cx - ccx, cy - ccy
+            if abs(ex) > tol or abs(ey) > tol:
+                sx, sy = self._pixel_scale()
+                self._move_counts(int(round(ex * sx)), int(round(ey * sy)), step=48)
+                time.sleep(0.10)
+        self.link.press(hold_ms=hold_ms)
+        return True
+
+    # ------------------------------------------------------------------ 键盘桥
+    def kb_clients(self) -> int:
+        return self.kb.count(self._device())
+
+    def insert(self, text: str) -> int:
+        return self.kb.insert(text, self._device())
+
+    def kb_send(self) -> int:
+        return self.kb.send(self._device())
+
+    def kb_clear(self, n: int = 48) -> None:
+        try:
+            self.kb.delete(n, self._device())
+        except Exception:  # noqa: BLE001
+            pass
+
+    def prepare_keyboard(self, timeout: float = 1.6) -> bool:
+        """确保聊天页键盘已弹出（键盘扩展已连上）。"""
+        if self.kb_clients() > 0:
+            return True
+        f = self.frame()
+        for y_ratio in (0.935, 0.905):
+            try:
+                self.tap_px_verified(int(f.width * 0.42), int(f.height * y_ratio))
+            except Exception as exc:  # noqa: BLE001
+                self.log.debug(f"点输入框异常：{exc}")
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                time.sleep(0.18)
+                if self.kb_clients() > 0:
+                    return True
+        return False
+
+    def _input_point(self, frame: Frame | None = None, keyboard_open: bool = True) -> tuple[int, int]:
+        f = frame or self.frame()
+        return int(f.width * 0.42), int(f.height * (0.70 if keyboard_open else 0.935))
+
+    # ------------------------------------------------------------------ 列表
+    def list_signature(self, frame: Frame | None = None, y0: float = 0.06, y1: float = 0.93):
+        f = frame or self.frame()
+        try:
+            import numpy as np
+
+            rect = Rect(0, int(f.height * y0), f.width, max(1, int(f.height * (y1 - y0))))
+            crop = crop_frame(f, rect)
+            arr = np.frombuffer(crop.bgra, dtype=np.uint8).reshape((crop.height, crop.width, 4))
+            return arr[::8, ::8, 0].astype(np.int16)
+        except Exception:  # noqa: BLE001
+            return None
+
+    @staticmethod
+    def sig_same(a, b, tol: float = 1.2) -> bool:
+        try:
+            import numpy as np
+
+            if a is None or b is None or getattr(a, "shape", None) != getattr(b, "shape", None):
+                return False
+            return float(np.abs(a - b).mean()) < tol
+        except Exception:  # noqa: BLE001
+            return False
+
+    def scroll_list(self, direction: int = 1, pages: int = 1) -> bool:
+        """滚动会话列表（direction=1 向下看更早的会话；-1 向上）。滚轮优先，无效回退拖拽。"""
+        try:
+            if not self.is_list_page():
+                return False
+        except Exception:  # noqa: BLE001
+            return False
+        direction = 1 if direction >= 0 else -1
+        moved = False
+        for _ in range(max(1, pages)):
+            try:
+                f = self.frame()
+                before = self.list_signature(f)
+                if before is None:
+                    return moved
+                changed = False
+                if self._scroll_mode != "drag":
+                    try:
+                        self.link.wheel(-10 * direction)
+                        time.sleep(0.22)
+                        after = self.list_signature(self.fresh_frame(self.hub.seq(), 0.6))
+                        changed = after is not None and not self.sig_same(before, after)
+                        if changed:
+                            self._scroll_mode = "wheel"
+                    except Exception:  # noqa: BLE001
+                        changed = False
+                if not changed:
+                    try:
+                        if self.move_to_px(int(f.width * 0.5), int(f.height * 0.60)):
+                            self.link.drag(0, -460 * direction, step=32, delay_ms=6)
+                            time.sleep(0.26)
+                            after = self.list_signature(self.fresh_frame(self.hub.seq(), 0.6))
+                            changed = after is not None and not self.sig_same(before, after)
+                            if changed:
+                                self._scroll_mode = "drag"
+                            self.link.home()
+                    except Exception:  # noqa: BLE001
+                        changed = False
+                if not changed:
+                    return moved
+                moved = True
+                time.sleep(0.06)
+            except Exception as exc:  # noqa: BLE001
+                self.log.debug(f"列表滚动异常：{exc}")
+                break
+        if moved:
+            self.log.debug(f"列表滚动 {'下' if direction > 0 else '上'}（{self._scroll_mode or '?'}）")
+        return moved
+
+    def scan_rows(self, frame: Frame | None = None, y0: float = 0.04, y1: float = 0.92) -> list[tuple[str, Rect]]:
+        f = frame or self.frame()
+        rows = self._region_pairs(f, y0, y1)
+        rows.sort(key=lambda tr: (tr[1].y, tr[1].x))
+        return rows
+
+    def parse_mentions(self, rows: list[tuple[str, Rect]], names: list[str], universal_triggers: list[str]) -> list[dict]:
+        hits: list[dict] = []
+        group_by_name = {g["name"]: g for g in self.groups.all()}
+        for name in names:
+            if not name:
+                continue
+            g = group_by_name.get(name) or {}
+            trigs = g.get("triggers") or universal_triggers or []
+            for text, rect in rows:
+                t = text.strip()
+                if name not in t or len(t) > 32:
+                    continue
+                below = [
+                    tt.strip()
+                    for tt, rr in rows
+                    if 0 <= rr.y - (rect.y + rect.h) <= 95 and tt.strip()
+                ]
+                preview = " ".join(below[:3])
+                norm = preview.replace("＠", "@")
+                at_marker = ("有人@我" in norm) or ("有人@" in norm)
+                trigger = ""
+                for tr in trigs:
+                    if tr and (tr in norm or tr.replace("@", "＠") in preview):
+                        trigger = tr
+                        break
+                if not trigger and not at_marker:
+                    continue
+                body = re.sub(r"^[\[\(【]?\s*有人@我\s*[\]\)】]?", "", norm).strip()
+                sender = ""
+                m = re.match(r"^([^:：]{1,24}?)[:：]\s*(.*)$", body)
+                if m:
+                    sender = m.group(1).strip()
+                    body = m.group(2).strip()
+                hits.append(
+                    {
+                        "group": name,
+                        "sender": sender,
+                        "preview": preview,
+                        "text": body or preview,
+                        "trigger": trigger or (trigs[0] if trigs else ""),
+                        "at_marker": at_marker,
+                        "rect": rect,
+                    }
+                )
+                break
+        return hits
+
+    def _group_row(self, rows: list[tuple[str, Rect]], name: str) -> Rect | None:
+        for text, rect in rows:
+            t = text.strip()
+            if not t or len(t) > 24:
+                continue
+            if t == name or t.startswith(name):
+                return rect
+        return None
+
+    def navigate_to_group(self, name: str) -> bool:
+        """在当前（或滚动后的）列表页找到群并点进去。"""
+        self.entry_trigger = False
+        try:
+            if not self.is_list_page():
+                if not self.to_list():
+                    return False
+            if not self.ensure_pointer():
+                return False
+            frame = self.frame()
+            rows = self.scan_rows(frame)
+            rect = self._group_row(rows, name)
+            if rect is None:
+                return False
+            for i in range(2):
+                ok = self.tap_px_verified(rect.cx, rect.cy) if i else self.tap_px(rect.cx, rect.cy)
+                if not ok:
+                    continue
+                time.sleep(0.5)
+                actual = self.title_text(force=True) or ""
+                if name in actual or actual in name:
+                    preview = " ".join(
+                        x for x, r in rows if rect.y + rect.h - 8 <= r.y <= rect.y + rect.h + 95
+                    )
+                    self.entry_trigger = ("@" in preview) or ("有人@" in preview)
+                    self.log.ok(f"已进入群「{name}」（标题：{actual}）")
+                    return True
+                if not self.is_list_page():
+                    self.to_list()
+            return False
+        except Exception as exc:  # noqa: BLE001
+            self.log.debug(f"navigate_to_group 异常：{exc}")
+            return False
+
+    def _back_from_search(self) -> None:
+        try:
+            f = self.frame()
+            seq = self.hub.seq()
+            self.tap_px_verified(int(f.width * 0.07), int(f.height * 0.075))
+            time.sleep(0.4)
+            if not self.is_list_page(self.fresh_frame(seq, 0.6)):
+                # 再点一次返回
+                self.tap_px_verified(int(f.width * 0.07), int(f.height * 0.075))
+                time.sleep(0.35)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def enter_group_by_search(self, name: str) -> bool:
+        """会话列表搜索框 → 输入群名 → 点结果进入群。"""
+        try:
+            if not self.is_list_page():
+                return False
+            frame = self.frame()
+            rows = self.scan_rows(frame, 0.02, 0.30)
+            hit = None
+            for text, rect in rows:
+                if "搜索" in text.strip() and len(text.strip()) <= 8:
+                    hit = rect
+                    break
+            if hit is not None:
+                sx, sy = hit.cx, hit.cy
+            else:
+                sx, sy = int(frame.width * 0.5), int(frame.height * 0.12)
+            self.log.step(f"进群（搜索直达）：点搜索框 ({sx},{sy})")
+            seq = self.hub.seq()
+            if not self.tap_px_verified(sx, sy):
+                return False
+            time.sleep(self._ms("after_search_ms", 550))
+            # 搜索页可能自动弹键盘；没弹则点一下搜索输入框
+            if self.kb_clients() <= 0:
+                frame = self.fresh_frame(seq, 0.8)
+                self.tap_px_verified(int(frame.width * 0.42), int(frame.height * 0.115))
+                time.sleep(0.4)
+            for _ in range(8):
+                if self.kb_clients() > 0:
+                    break
+                time.sleep(0.15)
+            if self.kb_clients() <= 0:
+                self.log.warn("搜索框没唤起 wxAi Keyboard，回退列表滚动找群")
+                self._back_from_search()
+                return False
+            self.kb_clear(40)
+            time.sleep(0.15)
+            if self.insert(name) <= 0:
+                self._back_from_search()
+                return False
+            time.sleep(self._ms("after_search_ms", 550) + 0.15)
+            frame = self.fresh_frame(self.hub.seq(), 0.9)
+            rows = self.scan_rows(frame, 0.05, 0.90)
+            cands = [
+                (t, r)
+                for t, r in rows
+                if name in t.strip() and len(t.strip()) <= 30 and r.y > frame.height * 0.13
+            ]
+            if not cands:
+                cands = [
+                    (t, r)
+                    for t, r in rows
+                    if name in t.strip() and len(t.strip()) <= 30 and r.y > frame.height * 0.10
+                ]
+            if not cands:
+                self.log.warn(f"搜索结果没找到群「{name}」，回退列表滚动找群")
+                self.kb_clear(40)
+                time.sleep(0.15)
+                self._back_from_search()
+                return False
+            t, r = min(cands, key=lambda x: x[1].y)
+            self.log.info(f"点搜索结果「{t.strip()[:20]}」({r.cx},{r.cy})")
+            seq = self.hub.seq()
+            if not self.tap_px_verified(r.cx, r.cy):
+                self._back_from_search()
+                return False
+            time.sleep(self._ms("after_tap_ms", 420) + 0.15)
+            frame = self.fresh_frame(seq, 0.9)
+            title = self.title_text(frame, force=True) or ""
+            if title and (name in title or title in name):
+                self.log.ok(f"搜索直达进入群「{name}」（标题：{title}）")
+                self.entry_trigger = ("@" in t) or ("有人@" in t)
+                return True
+            self.log.warn(f"点击搜索结果后标题不是目标群：{title!r}")
+            if not self.is_list_page(frame):
+                self.to_list()
+            return False
+        except Exception as exc:  # noqa: BLE001
+            self.log.warn(f"搜索直达进群异常：{exc}")
+            try:
+                if not self.is_list_page():
+                    self.to_list()
+            except Exception:  # noqa: BLE001
+                pass
+            return False
+
+    def enter_group(self, name: str) -> bool:
+        """进入目标群：已在群里直接成功；搜索直达优先（可配置），失败回退列表滚动查找。"""
+        try:
+            title = self.title_text(force=True) or ""
+            if title and (name in title or title in name) and not self.is_list_page():
+                return True
+            if not self.to_list():
+                self.log.warn("无法回到会话列表，进群失败")
+                return False
+            if not self.ensure_pointer():
+                self.log.warn("指针未校准且自动校准失败，无法进群")
+                return False
+            self.log.step(f"进入目标群「{name}」")
+            mode = str(self._cfg("group_entry_mode", "auto") or "auto")
+            if mode != "scroll":
+                if self.enter_group_by_search(name):
+                    return True
+                if not self.to_list():
+                    return False
+            if self.navigate_to_group(name):
+                return True
+            # 先滚回顶部
+            for _ in range(8):
+                if not self.scroll_list(-1):
+                    break
+            if self.navigate_to_group(name):
+                return True
+            pages = 0
+            max_pages = int(self._cfg("max_sweep_pages", 12) or 12)
+            while pages < max_pages:
+                if not self.scroll_list(1):
+                    break
+                pages += 1
+                if self.navigate_to_group(name):
+                    return True
+            if pages:
+                self.scroll_list(-1, pages=pages)
+            return False
+        except Exception as exc:  # noqa: BLE001
+            self.log.warn(f"进群异常：{exc}")
+            return False
+
+    # ------------------------------------------------------------------ 聊天读取
+    def read_lines(self, frame: Frame | None = None, include_self: bool = False) -> list[ChatLine]:
+        f = frame or self.frame()
+        kb_open = False
+        try:
+            kb_open = self.kb_clients() > 0
+        except Exception:  # noqa: BLE001
+            kb_open = False
+        y0, y1 = 0.085, (0.68 if kb_open else 0.80)
+        rect = Rect(0, int(f.height * y0), int(f.width * 0.88), max(1, int(f.height * (y1 - y0))))
+        crop = crop_frame(f, rect)
+        try:
+            import numpy as np
+
+            arr = np.frombuffer(crop.bgra, dtype=np.uint8).reshape((crop.height, crop.width, 4))
+            sig = arr[::10, ::10, 0].astype(np.int16)
+        except Exception:  # noqa: BLE001
+            sig = None
+        sig_key = (f.width, f.height, round(y0, 2), round(y1, 2))
+        if (
+            sig is not None
+            and self._chat_sig is not None
+            and self._chat_cache
+            and self._sig_cached_key == sig_key
+            and self.sig_same(sig, self._chat_sig)
+        ):
+            lines = self._chat_cache
+        else:
+            items = self.ocr_region(f, y0, y1, 0.0, 0.88)
+            lines = rebuild_lines(items, f.width, f.height, self_ratio=0.56)
+            lines = strip_noise(lines)
+            lines = attach_sender_labels(lines)
+            lines = merge_bubbles(lines)
+            self._chat_sig = sig
+            self._chat_cache = lines
+            self._sig_cached_key = sig_key
+        if include_self:
+            return list(lines)
+        return [ln for ln in lines if not ln.is_self]
+
+    _sig_cached_key = None
+
+
+# 兼容常量导出
+__all__ = ["Phone", "PhoneError", "AUTO_PREFIX"]
