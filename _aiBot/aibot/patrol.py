@@ -104,11 +104,28 @@ class Patrol:
             try:
                 if not self.running:
                     if self.auto_pending and self.runner.hub.has_fresh() and self.runner.link.connected:
-                        self.running = True
-                        self.paused = False
-                        self.auto_pending = False
-                        self.force_sweep = True
-                        self.log.ok("画面与 ESP32 已就绪，自动开始巡检")
+                        ready_list = False
+                        try:
+                            f0 = self.phone.frame()
+                            min_w0 = int(self._cfg("min_phone_width", 340) or 340)
+                            ready_list = (
+                                f0.width >= min_w0
+                                and f0.height >= int(min_w0 * 1.9)
+                                and self.phone.is_list_page(f0)
+                            )
+                        except Exception:  # noqa: BLE001
+                            ready_list = False
+                        if ready_list:
+                            self.running = True
+                            self.paused = False
+                            self.auto_pending = False
+                            self.force_sweep = True
+                            self.log.ok("画面、ESP32、微信会话列表已就绪，自动开始巡检")
+                            continue
+                        self.state = "waiting_list"
+                        self.detail = "等待微信会话列表页（请把手机停在会话列表）"
+                        time.sleep(0.35)
+                        continue
                     else:
                         self.state = "idle"
                         self.detail = "等待画面/ESP32" if self.auto_pending else "未开始"
@@ -123,6 +140,27 @@ class Patrol:
                     self.state = "calibrating"
                     self.detail = "自动校准中"
                     time.sleep(0.15)
+                    continue
+
+                # 0) 画面分辨率守卫：太小（OCR 不可靠）时一律不巡检、不处理任务
+                try:
+                    guard = self.phone.frame()
+                except PhoneError:
+                    self.state = "waiting_frame"
+                    self.detail = "等待手机画面"
+                    time.sleep(0.35)
+                    continue
+                min_w = int(self._cfg("min_phone_width", 340) or 340)
+                if guard.width < min_w or guard.height < int(min_w * 1.9):
+                    self.state = "lowres"
+                    self.detail = f"画面过小 {guard.width}×{guard.height}（需放大 Mirrorfox 窗口）"
+                    now = time.time()
+                    if now - getattr(self, "_lowres_warn_at", 0.0) > 10:
+                        self._lowres_warn_at = now
+                        self.log.warn(
+                            f"画面分辨率过低（{guard.width}×{guard.height}，需宽≥{min_w}），已暂停巡检/任务；请放大 Mirrorfox 窗口（会自动放大）"
+                        )
+                    time.sleep(0.5)
                     continue
 
                 # 1) 优先处理队列
@@ -178,11 +216,22 @@ class Patrol:
                 if not self.phone.is_list_page(frame):
                     self.state = "to_list"
                     self.detail = "返回会话列表"
+                    ok_back = False
                     try:
                         with self.runner.op_lock:
-                            self.phone.to_list()
+                            ok_back = self.phone.to_list(max_tries=2)
                     except Exception as exc:  # noqa: BLE001
                         self.log.debug(f"回列表失败：{exc}")
+                    if not ok_back:
+                        # 铁律：不在会话列表页就停手，不盲点/乱滑；等用户切回列表后点继续
+                        self.log.error("当前不在微信会话列表页，返回失败；已暂停巡检（请把手机切回会话列表后点「继续」）")
+                        self.paused = True
+                        self.state = "notlist"
+                        self.detail = "不在会话列表页"
+                        try:
+                            self.runner.link.release_all()
+                        except Exception:  # noqa: BLE001
+                            pass
                     self._top_sig = None
                     time.sleep(0.35)
                     continue
@@ -203,7 +252,6 @@ class Patrol:
                 if self.force_sweep or (time.time() - self._last_sweep) >= sweep_sec:
                     self.state = "sweeping"
                     self.detail = "全量巡检"
-                    self.log.step("开始全量翻页巡检…")
                     try:
                         with self.runner.op_lock:
                             found = self._full_sweep()
@@ -271,6 +319,17 @@ class Patrol:
     # ------------------------------------------------------------------ 全量巡检
     def _full_sweep(self) -> int:
         phone = self.phone
+        frame0 = phone.frame()
+        if not phone.is_list_page(frame0):
+            return 0
+        rows, bottom = phone.list_row_stats(frame0)
+        if not phone.list_is_full(frame0):
+            now = time.time()
+            if now - getattr(self, "_notfull_log_at", 0.0) > 60:
+                self._notfull_log_at = now
+                self.log.info(f"会话列表未满屏（{rows} 行，底部 {bottom:.0%}），无需翻页；只做顶部快扫")
+            return 0
+        self.log.step(f"会话列表满屏（{rows} 行到底），开始全量翻页巡检…")
         # 先滚到顶部
         for _ in range(14):
             if not phone.scroll_list(-1):
@@ -298,6 +357,14 @@ class Patrol:
             if not phone.scroll_list(1):
                 break
             time.sleep(0.08)
+            nf = phone.fresh_frame(phone.hub.seq(), 0.6)
+            if not phone.is_list_page(nf):
+                self.log.warn("翻页后不在会话列表页，停止本次全量巡检")
+                try:
+                    phone.to_list(max_tries=2)
+                except Exception:  # noqa: BLE001
+                    pass
+                break
         # 回到顶部
         for _ in range(max(2, pages + 2)):
             if not phone.scroll_list(-1):

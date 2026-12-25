@@ -28,6 +28,9 @@ DEFAULTS: dict[str, Any] = {
     "capture_fps": 60,
     "capture_quality": 88,
     "capture_max_side": 1600,
+    "min_phone_width": 340,          # 手机画面宽度低于此值：暂停巡检并自动放大 Mirrorfox 窗口
+    "full_list_min_rows": 7,         # 会话列表满屏最少可见行数（不满不许向下滑）
+    "full_list_bottom_ratio": 0.80,  # 最后一行底部到达屏幕这个比例才算满屏（下方可能还有更多）
     # ESP32 串口
     "serial_port": "auto",          # auto: 自动找 CH340/COM5
     "serial_baud": 115200,

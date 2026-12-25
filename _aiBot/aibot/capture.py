@@ -34,6 +34,8 @@ class WindowCapture:
         self._crop_box: tuple[int, int, int, int] | None = None
         self._last_detect = 0.0
         self._last_emit = 0.0
+        self._last_resize = 0.0
+        self._gen = 0
         self._shape = None
         self._frame_at = 0.0
         self.seq = 0
@@ -111,6 +113,25 @@ class WindowCapture:
             return bool(ctypes.windll.user32.IsIconic(hwnd))
         except Exception:  # noqa: BLE001
             return False
+
+    def _enlarge_window(self) -> None:
+        """手机画面太小（OCR 会读错）：把 Mirrorfox 自动调到窄高 900×1100（画面约 379×821）。"""
+        try:
+            user32 = ctypes.windll.user32
+            hwnd = self._hwnd or self._find()
+            if not hwnd:
+                return
+            r = _RECT()
+            user32.GetWindowRect(hwnd, ctypes.byref(r))
+            sw, sh = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+            w, h = 900, 1100
+            x = max(0, min(int(r.left), max(0, sw - w)))
+            y = max(0, min(int(r.top), max(0, sh - h)))
+            # SWP_NOSIZE? 需要调整大小；NOZORDER|NOACTIVATE 不抢焦点
+            user32.SetWindowPos(hwnd, 0, x, y, w, h, 0x0014)
+            log.warn("Mirrorfox 窗口内手机画面过小，已自动放大到 900×1100（画面约 379×821，识别更准）")
+        except Exception as exc:  # noqa: BLE001
+            log.debug(f"自动放大 Mirrorfox 窗口失败：{exc}")
 
     def _ensure_restored(self) -> None:
         try:
@@ -299,6 +320,10 @@ class WindowCapture:
                 self.crop = phone
                 if self.error:
                     log.ok(f"已锁定手机画面：{phone[2]}×{phone[3]}（裁剪 {list(phone)}）")
+                min_w = int(self._opt("min_phone_width", 340) or 340)
+                if phone[2] < min_w and now - self._last_resize > 15.0:
+                    self._last_resize = now
+                    self._enlarge_window()
         if self._crop_box is None:
             return
         x, y, w, h = self._crop_box
@@ -394,10 +419,19 @@ class WindowCapture:
                 continue
             ctl = {"control": None}
             self._frame_at = 0.0
+            self._gen += 1
+            my_gen = self._gen
 
             @cap.event
             def on_frame_arrived(frame, control):
                 ctl["control"] = control
+                if self._stop.is_set() or my_gen != self._gen:
+                    # 旧会话残留回调：停掉，避免同一帧被重复处理
+                    try:
+                        control.stop()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return
                 try:
                     self._process(frame.frame_buffer)
                 except Exception as exc:  # noqa: BLE001

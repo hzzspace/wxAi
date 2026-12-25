@@ -59,11 +59,14 @@ def detect(jpeg_bytes: bytes, hint: tuple[float, float] | None = None) -> dict |
     if not cands:
         return None
     if hint is not None:
+        # 给了预期位置：只在预期附近找；找不到就返回 None（例如指针在输入框上变成工字光标），
+        # 绝不拿界面里的其它红色图标冒充指针。
         near = min(cands, key=lambda c: (c["x"] - hint[0]) ** 2 + (c["y"] - hint[1]) ** 2)
-        if (near["x"] - hint[0]) ** 2 + (near["y"] - hint[1]) ** 2 <= (w * 0.45) ** 2:
+        if (near["x"] - hint[0]) ** 2 + (near["y"] - hint[1]) ** 2 <= (w * 0.38) ** 2:
             out = dict(near)
             out.update({"width": w, "height": h})
             return out
+        return None
     best = min(cands, key=lambda c: abs(c["size"] - ref))
     out = dict(best)
     out.update({"width": w, "height": h})

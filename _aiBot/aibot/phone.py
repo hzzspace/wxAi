@@ -52,6 +52,7 @@ class Phone:
         self._title = ""
         self._title_at = 0.0
         self._title_seq = -1
+        self._title_sig = None
         self._chat_sig = None
         self._chat_cache: list[ChatLine] = []
         self._scroll_mode = ""
@@ -139,8 +140,30 @@ class Phone:
     def title_text(self, frame: Frame | None = None, force: bool = False) -> str:
         f = frame or self.frame()
         now = time.time()
-        if not force and self._title and now - self._title_at < 0.8:
-            return self._title
+        sig = None
+        try:
+            import numpy as np
+
+            region = Rect(int(f.width * 0.16), int(f.height * 0.032), max(1, int(f.width * 0.72)), max(1, int(f.height * 0.08)))
+            crop = crop_frame(f, region)
+            arr = np.frombuffer(crop.bgra, dtype=np.uint8).reshape((crop.height, crop.width, 4))
+            sig = arr[::4, ::4, 0].astype(np.int16)
+        except Exception:  # noqa: BLE001
+            sig = None
+        if (
+            not force
+            and self._title
+            and sig is not None
+            and self._title_sig is not None
+            and getattr(sig, "shape", None) == getattr(self._title_sig, "shape", None)
+        ):
+            try:
+                import numpy as np
+
+                if float(np.abs(sig - self._title_sig).mean()) < 1.5:
+                    return self._title
+            except Exception:  # noqa: BLE001
+                pass
         items = self.ocr_region(f, 0.032, 0.112, 0.16, 0.88)
         text = " ".join(it.text for it in sorted(items, key=lambda i: (i.rect.y, i.rect.x)) if it.text).strip()
         text = re.sub(r"\s+", " ", text)
@@ -148,6 +171,7 @@ class Phone:
             self._title = text
             self._title_at = now
             self._title_seq = f.seq
+            self._title_sig = sig
         return text or self._title
 
     # ------------------------------------------------------------------ page
@@ -167,11 +191,53 @@ class Phone:
             return False
 
     def is_list_page(self, frame: Frame | None = None) -> bool:
+        """是否在微信会话列表页：必须有左下角绿色微信 tab，且标题=微信/或顶部有搜索占位。"""
         f = frame or self.frame()
-        if self._tab_is_wechat(f):
+        if not self._tab_is_wechat(f):
+            return False
+        title = self.title_text(f) or ""
+        if "微信" in title or "WeChat" in title:
             return True
-        title = self.title_text(f, force=True) or ""
-        return "微信" in title or "WeChat" in title
+        try:
+            rows = self._region_pairs(f, 0.10, 0.20)
+            return any("搜索" in t.strip() and len(t.strip()) <= 4 for t, _r in rows)
+        except Exception:  # noqa: BLE001
+            return False
+
+    def list_row_stats(self, frame: Frame | None = None) -> tuple[int, float]:
+        """统计会话列表可见会话行数与最后一行底部比例（判断下方是否还有更多会话）。"""
+        f = frame or self.frame()
+        try:
+            rows = self.scan_rows(f, 0.12, 0.92)
+        except Exception:  # noqa: BLE001
+            return 0, 0.0
+        left = [
+            (t.strip(), r)
+            for t, r in rows
+            if f.width * 0.10 <= r.x <= f.width * 0.62 and t.strip()
+        ]
+        gap_max = max(12, int(f.height * 0.038))
+        titles = 0
+        for t, r in left:
+            if len(t) > 26:
+                continue
+            for _t2, r2 in left:
+                if 0 < (r2.y - (r.y + r.h)) <= gap_max and abs(r2.x - r.x) <= f.width * 0.08:
+                    titles += 1
+                    break
+        bottom = max((r.y + r.h for _t, r in left), default=0) / max(1, f.height)
+        return titles, round(bottom, 3)
+
+    def list_is_full(self, frame: Frame | None = None) -> bool:
+        """会话列表是否满屏（下方可能还有更多会话，才允许向上翻页）。"""
+        f = frame or self.frame()
+        n, bottom = self.list_row_stats(f)
+        try:
+            min_rows = int(self._cfg("full_list_min_rows", 7) or 7)
+            min_bottom = float(self._cfg("full_list_bottom_ratio", 0.80) or 0.80)
+        except (TypeError, ValueError):
+            min_rows, min_bottom = 7, 0.80
+        return n >= min_rows and bottom >= min_bottom
 
     def _tap_back(self, wait: float = 0.45) -> bool:
         self.tap_px(self.frame().width * 0.07, self.frame().height * 0.075)
@@ -181,31 +247,32 @@ class Phone:
         except Exception:  # noqa: BLE001
             return False
 
-    def to_list(self, max_tries: int = 3) -> bool:
+    def to_list(self, max_tries: int = 4) -> bool:
+        """回到微信会话列表：兼容聊天页返回箭头 / 搜索页「取消」或左上返回箭头，多次尝试并验证。"""
         try:
             if self.is_list_page():
                 return True
         except Exception:  # noqa: BLE001
             return False
+        points = [(0.06, 0.082), (0.045, 0.10), (0.052, 0.115), (0.07, 0.075)]
         for attempt in range(max(1, max_tries)):
             try:
                 f = self.frame()
                 cancel = None
                 try:
                     rows = self._region_pairs(f, 0.02, 0.17)
-                    cancel = next((r for t, r in rows if "取消" in t.strip() and len(t.strip()) <= 4), None)
+                    cancel = next(
+                        (r for t, r in rows if "取消" in t.strip() and len(t.strip()) <= 4 and r.cx > f.width * 0.6),
+                        None,
+                    )
                 except Exception:  # noqa: BLE001
                     cancel = None
                 seq = self.hub.seq()
                 if cancel is not None:
-                    # 搜索页：点右上角「取消」
                     self.tap_px_verified(cancel.cx, cancel.cy)
-                elif attempt == 0:
-                    # 聊天页：左上角返回 <
-                    self.tap_px_verified(int(f.width * 0.07), int(f.height * 0.075))
                 else:
-                    # 搜索页左上角返回箭头
-                    self.tap_px_verified(int(f.width * 0.05), int(f.height * 0.093))
+                    rx, ry = points[attempt % len(points)]
+                    self.tap_px_verified(int(f.width * rx), int(f.height * ry))
                 time.sleep(self._ms("after_back_ms", 450))
                 if self.is_list_page(self.fresh_frame(seq, 0.9)):
                     self._title = "微信"
@@ -275,7 +342,12 @@ class Phone:
             return False
         self.link.home()
         time.sleep(0.12)
-        self._move_counts(got[0], got[1])
+        # 先 X 后 Y 单轴移动：iOS 斜向移动会叠加加速度而乱飘
+        if got[0]:
+            self._move_counts(got[0], 0)
+            time.sleep(0.08)
+        if got[1]:
+            self._move_counts(0, got[1])
         time.sleep(0.22)
         return True
 
@@ -315,16 +387,23 @@ class Phone:
         self._tap_counts(got[0], got[1])
         return True
 
-    def _closed_loop_move(self, fx: int, fy: int, cx: int, cy: int, tol: int = 9, max_iter: int = 3, settle: float = 0.26):
-        """按校准映射走到目标像素，并用红点位置闭环修正；返回 (是否可信, 指针位置)。"""
+    def _closed_loop_move(self, fx: int, fy: int, cx: int, cy: int, tol: int = 9, max_iter: int = 5, settle: float = 0.22):
+        """按校准映射走到目标像素，并用红点位置闭环修正；返回 (是否可信, 指针位置)。
+
+        移动策略：home 后先 X 轴再 Y 轴（单轴移动线性稳定）；修正每次只动一个轴。
+        """
         f = self.frame()
         got = self.calib().counts_for(cx, cy)
         if not got:
             return False, None
         sx, sy = self._pixel_scale()
         self.link.home()
-        time.sleep(0.12)
-        self._move_counts(got[0], got[1])
+        time.sleep(0.11)
+        if got[0]:
+            self._move_counts(got[0], 0)
+            time.sleep(0.06)
+        if got[1]:
+            self._move_counts(0, got[1])
         cur = self._cursor_at((fx, fy), settle=settle)
         for _ in range(max_iter):
             if cur is None:
@@ -333,12 +412,21 @@ class Phone:
             ex, ey = cx - ccx, cy - ccy
             if abs(ex) <= tol and abs(ey) <= tol:
                 break
-            cdx, cdy = int(round(ex * sx)), int(round(ey * sy))
-            if abs(cdx) < 1 and abs(cdy) < 1:
+            # 优先修正误差较大的轴；一次只动一个轴
+            if abs(ex) >= abs(ey) and abs(ex) > tol:
+                cdx = int(round(ex * sx))
+                cdx = max(-160, min(160, cdx))
+                if cdx == 0:
+                    break
+                self._move_counts(cdx, 0)
+            elif abs(ey) > tol:
+                cdy = int(round(ey * sy))
+                cdy = max(-160, min(160, cdy))
+                if cdy == 0:
+                    break
+                self._move_counts(0, cdy)
+            else:
                 break
-            cdx = max(-120, min(120, cdx))
-            cdy = max(-120, min(120, cdy))
-            self._move_counts(cdx, cdy)
             cur = self._cursor_at((fx, fy), settle=settle)
         if cur is None:
             return True, None
@@ -438,6 +526,15 @@ class Phone:
         except Exception:  # noqa: BLE001
             return False
         direction = 1 if direction >= 0 else -1
+        if direction > 0:
+            # 铁律：只有当前会话列表满屏（下方可能还有更多会话）才允许向下滑
+            try:
+                f0 = self.frame()
+                if not self.list_is_full(f0):
+                    self.log.debug(f"会话列表未满屏 {self.list_row_stats(f0)}，不向下滑动")
+                    return False
+            except Exception:  # noqa: BLE001
+                return False
         moved = False
         for _ in range(max(1, pages)):
             try:
@@ -458,18 +555,33 @@ class Phone:
                         changed = False
                 if not changed:
                     try:
-                        if self.move_to_px(int(f.width * 0.5), int(f.height * 0.60)):
-                            self.link.drag(0, -460 * direction, step=32, delay_ms=6)
-                            time.sleep(0.26)
-                            after = self.list_signature(self.fresh_frame(self.hub.seq(), 0.6))
+                        tx, ty = int(f.width * 0.5), int(f.height * 0.60)
+                        cx, cy = self.scaled_px(f, tx, ty)
+                        okp, _cur = self._closed_loop_move(tx, ty, cx, cy, tol=10, max_iter=3, settle=0.20)
+                        if okp:
+                            self.link.drag(0, -400 * direction, step=24, delay_ms=8)
+                            time.sleep(0.30)
+                            nf = self.fresh_frame(self.hub.seq(), 0.7)
+                            after = self.list_signature(nf)
                             changed = after is not None and not self.sig_same(before, after)
                             if changed:
                                 self._scroll_mode = "drag"
                             self.link.home()
+                            if changed and not self.is_list_page(nf):
+                                # 拖拽误触打开了别的页面：立刻回列表并停止滚动
+                                self.to_list()
+                                return False
                     except Exception:  # noqa: BLE001
                         changed = False
                 if not changed:
                     return moved
+                try:
+                    if not self.is_list_page(self.frame()):
+                        self.log.warn("滑动后离开了会话列表页，停止滑动并尝试返回")
+                        self.to_list(max_tries=2)
+                        return False
+                except Exception:  # noqa: BLE001
+                    pass
                 moved = True
                 time.sleep(0.06)
             except Exception as exc:  # noqa: BLE001
@@ -497,7 +609,7 @@ class Phone:
                 t = text.strip()
                 if name not in t or len(t) > 32:
                     continue
-                gap_limit = max(42, int(rect.h * 2.6))
+                gap_limit = max(18, int(rect.h * 2.3))
                 below = [
                     tt.strip()
                     for tt, rr in rows
@@ -582,24 +694,7 @@ class Phone:
 
     def _back_from_search(self) -> None:
         try:
-            for _ in range(2):
-                f = self.frame()
-                if self.is_list_page(f):
-                    return
-                cancel = None
-                try:
-                    rows = self._region_pairs(f, 0.02, 0.17)
-                    cancel = next((r for t, r in rows if "取消" in t.strip() and len(t.strip()) <= 4), None)
-                except Exception:  # noqa: BLE001
-                    cancel = None
-                seq = self.hub.seq()
-                if cancel is not None:
-                    self.tap_px_verified(cancel.cx, cancel.cy)
-                else:
-                    self.tap_px_verified(int(f.width * 0.05), int(f.height * 0.093))
-                time.sleep(0.4)
-                if self.is_list_page(self.fresh_frame(seq, 0.7)):
-                    return
+            self.to_list(max_tries=3)
         except Exception:  # noqa: BLE001
             pass
 
